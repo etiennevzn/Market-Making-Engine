@@ -6,22 +6,17 @@
 //1. No informed orders
 TEST(InformedFlow, DisabledByDefault){
     NoiseConfig config;
-    double durationSeconds = 30.0;
-    const double warmupSeconds = 10.0;
-
     Simulator simulator;
     Exchange exchange{simulator};
     NoiseTraders noise{simulator, exchange, config};
     
     noise.Start();
-
-    const SimTime end = static_cast<SimTime>((warmupSeconds + durationSeconds) * kSecond);
-    simulator.RunUntil(end);
+    simulator.RunUntil(30 * kSecond);
 
     //After a standard run, we should have a couple jumps but no informed trades
-    EXPECT_EQ(noise.Counters().informedBuys, 0);
-    EXPECT_EQ(noise.Counters().informedSells, 0);
-    EXPECT_GT(noise.Counters().jumpsUp + noise.Counters().jumpsDown, 0);
+    EXPECT_EQ(noise.Counters().informedBuys, 0u);
+    EXPECT_EQ(noise.Counters().informedSells, 0u);
+    EXPECT_GT(noise.Counters().jumpsUp + noise.Counters().jumpsDown, 5u);
 }
 
 // 2. Avec proba 1 : chaque saut est précédé d'un ordre informé, dans la bonne direction

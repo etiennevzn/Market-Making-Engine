@@ -86,19 +86,32 @@ void NoiseTraders::OnLimitArrival(Side side){
     simulator_.ScheduleAfter(lifetime, [this, id]{ exchange_.Cancel(id); });
 }
 
-//Marketable order = FillAndKill limit order priced well beyond the touch: it sweeps the book up to its size, 
-//and whatever cannot be filled is cancelled (the engine's own Market type would leave the remainder resting at the worst price).
-void NoiseTraders::OnMarketableArrival(Side side){
+//Construct a marketable order = FillAndKill limit order priced well beyond the touch: 
+//it sweeps the book up to its size, and whatever cannot be filled is cancelled.
+void NoiseTraders::SubmitMarketable(Side side, Quantity quantity){
     const auto touch = side == Side::Buy ? exchange_.Book().BestAsk() : exchange_.Book().BestBid();
     if(!touch) return;
 
     const Price limit = side == Side::Buy ? *touch + config_.marketSlippageTicks : *touch - config_.marketSlippageTicks;
-    const Quantity quantity = DrawQuantity();
     const OrderId id = exchange_.NextOrderId();
-
     exchange_.Submit(std::make_shared<Order>(OrderType::FillAndKill, id, side, limit, quantity, Constants::NoParticipant));
 }
 
-void NoiseTraders::OnJump(){
-    reference_ += rng_.Bernoulli(0.5) ? 1 : -1;
+//Submits an order using a random quantity
+void NoiseTraders::OnMarketableArrival(Side side){
+    SubmitMarketable(side, DrawQuantity());
 }
+
+//Informed trade: submits an order according to the future price move
+void NoiseTraders::OnInformedTrade(bool priceWillRise, Quantity quantity){
+    Side side = priceWillRise ? Side::Buy : Side::Sell;
+    SubmitMarketable(side, quantity);
+}
+
+void NoiseTraders::OnJump(bool up){
+    // TODO : le prix de référence bouge de +1 ou -1 tick
+    reference_ += rng_.Bernoulli(0.5) ? 1 : -1;
+}   
+
+
+

@@ -85,6 +85,8 @@ TEST(InformedFlow, DoesNotChangeThePricePath){
     EXPECT_EQ(without.informedOrders, 0u);
     EXPECT_GT(with.informedOrders, 20u);   // We check the informed run went well, otherwise the test proves nothing
 
+    // We compare the number of jumps and final reference price with and without informed orders:
+    // they should be the same
     EXPECT_EQ(without.jumpsUp, with.jumpsUp);
     EXPECT_EQ(without.jumpsDown, with.jumpsDown);
     EXPECT_EQ(without.reference, with.reference);

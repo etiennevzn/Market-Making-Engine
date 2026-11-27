@@ -24,6 +24,13 @@ struct NoiseConfig{
     double informedMeanSize = 20.0;
 };
 
+struct FlowCounters{
+    std::uint64_t jumpsUp{};
+    std::uint64_t jumpsDown{};
+    std::uint64_t informedBuys{};
+    std::uint64_t informedSells{};
+};
+
 // Anonymous background flow (ParticipantId 0) that gives the market maker something to trade against:
 //  - limit orders on both sides, around a reference price that does a random walk,
 //  - marketable (FillAndKill) orders, 
@@ -35,6 +42,7 @@ public:
 
     void Start(); // schedules the first event of every process
     Price ReferencePrice() const {return reference_;}
+    const FlowCounters& Counters() const {return counters_;}
 
 private:
     SimTime DelayFor(double ratePerSecond);
@@ -48,7 +56,7 @@ private:
     void OnMarketableArrival(Side side);
     void OnJump(bool up);
     void OnInformedTrade(bool priceWillRise, Quantity quantity);
-    
+
     void SubmitMarketable(Side side, Quantity quantity);
 
     Simulator& simulator_;
@@ -58,4 +66,5 @@ private:
     Rng jumpRng_;     
     Rng informedRng_;
     Price reference_;
+    FlowCounters counters_;
 };

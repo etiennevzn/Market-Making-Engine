@@ -104,13 +104,23 @@ void NoiseTraders::OnMarketableArrival(Side side){
 
 //Informed trade: submits an order according to the future price move
 void NoiseTraders::OnInformedTrade(bool priceWillRise, Quantity quantity){
-    Side side = priceWillRise ? Side::Buy : Side::Sell;
+    const Side side = priceWillRise ? Side::Buy : Side::Sell;
+    if(priceWillRise){
+        counters_.informedBuys++;
+    }else{
+        counters_.informedSells++;
+    }
+    
     SubmitMarketable(side, quantity);
 }
 
 void NoiseTraders::OnJump(bool up){
-    // TODO : le prix de référence bouge de +1 ou -1 tick
-    reference_ += rng_.Bernoulli(0.5) ? 1 : -1;
+    reference_ += up ? 1 : -1;
+    if(up){
+        counters_.jumpsUp++;
+    }else{
+        counters_.jumpsDown++;
+    }
 }   
 
 

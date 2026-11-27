@@ -48,8 +48,44 @@ TEST(InformedFlow, EveryJumpIsAnticipatedInTheRightDirection){
     EXPECT_TRUE(informedTotal == jumpsTotal || informedTotal == jumpsTotal + 1);
 }
 
-// 3. Activer le flux informé ne change pas le chemin du prix de référence
+
+namespace {
+
+struct PathResult{
+    Price reference{};
+    std::uint64_t jumpsUp{};
+    std::uint64_t jumpsDown{};
+    std::uint64_t informedOrders{};
+};
+
+PathResult RunPath(double informedProbability){
+    NoiseConfig config;
+    config.seed = 42;
+    config.informedProbability = informedProbability;
+
+    Simulator simulator;
+    Exchange exchange{simulator};
+    NoiseTraders noise{simulator, exchange, config};
+
+    noise.Start();
+    simulator.RunUntil(60 * kSecond);
+
+    const FlowCounters& counters = noise.Counters();
+    return PathResult{noise.ReferencePrice(), counters.jumpsUp, counters.jumpsDown,
+                      counters.informedBuys + counters.informedSells};
+}
+
+} // namespace
+
+// 3. Activating informed orders should not change the market itself (number of jumps, reference price...)
 TEST(InformedFlow, DoesNotChangeThePricePath){
-    // TODO : deux runs avec la même graine, informedProbability = 0 puis 1,
-    //        comparer ReferencePrice() à la fin et les compteurs de sauts
+    const PathResult without = RunPath(0.0);
+    const PathResult with = RunPath(1.0);
+
+    EXPECT_EQ(without.informedOrders, 0u);
+    EXPECT_GT(with.informedOrders, 20u);   // We check the informed run went well, otherwise the test proves nothing
+
+    EXPECT_EQ(without.jumpsUp, with.jumpsUp);
+    EXPECT_EQ(without.jumpsDown, with.jumpsDown);
+    EXPECT_EQ(without.reference, with.reference);
 }

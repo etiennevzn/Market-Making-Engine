@@ -1,8 +1,11 @@
-#include <fstream>
-#include <iostream>
-#include <string>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "Exchange.h"
@@ -18,15 +21,17 @@ struct Options{
     double duration = 300.0;
     Price offset = 0;
     double informed = 0.0;    
-    std::string csv;            
+    std::string csv;    
+    Price jumpSize = 1;        
 };
 
 void PrintUsage(){
-    std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--informed P] [--csv FILE]\n"
+    std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
               << "  --seeds K      number of seeds: N, N+1, ... (default 1)\n"
               << "  --duration S   simulated seconds after warm-up (default 300)\n"
               << "  --offset T     quote offset in ticks (default 0)\n"
+              << "  --jump N       size of a reference price jump, in ticks (default 1)\n"
               << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
               << "  --csv FILE     PnL samples, only used when seeds == 1\n";
 }
@@ -52,6 +57,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--offset") options.offset = std::stoi(value);
             else if(name == "--informed") options.informed = std::stod(value);
             else if(name == "--csv") options.csv = value;
+            else if(name == "--jump") options.jumpSize = std::stoi(value);
             else throw std::invalid_argument("unknown option " + name);
         }
 
@@ -179,11 +185,13 @@ int main(int argc, char* argv[]){
     const Options options = ParseArgs(argc, argv);
 
     if(options.seeds > 1 && !options.csv.empty()) std::cerr << "Note: --csv is ignored when --seeds > 1\n";
+    if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
 
     std::vector<double> pnl, markout1s, avgAbsPosition, fills;
 
     for(int i = 0; i < options.seeds; ++i){
         NoiseConfig noiseConfig;
+        noiseConfig.jumpSizeTicks = options.jumpSize;
         noiseConfig.seed = options.seed + i;
         noiseConfig.informedProbability = options.informed;
 
@@ -207,7 +215,8 @@ int main(int argc, char* argv[]){
 
     if(options.seeds > 1){
         std::cout << "\n" << options.seeds << " seeds, informed probability " << options.informed
-                << ", offset " << options.offset << " (mean +/- standard error)\n";
+                << ", jump " << options.jumpSize << ", offset " << options.offset
+                << " (mean +/- standard error)\n";
 
         PrintStat("PnL", Aggregate(pnl), 1);
         PrintStat("markout 1 s", Aggregate(markout1s), 3);

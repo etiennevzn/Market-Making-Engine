@@ -12,6 +12,7 @@ struct NoiseConfig{
     double limitRatePerSide = 40.0;   // limit orders per second, per side
     double marketRatePerSide = 4.0;   // marketable orders per second, per side
     double jumpRate = 1.0;            // jumps of the reference price per second (+/- 1 tick)
+    Price jumpSizeTicks = 1;          // size of each jump of the reference price 
     double meanLifetimeSec = 5.0;     // a limit order is cancelled after Exp(mean) seconds if still resting
     double meanDistanceTicks = 3.0;   // limit orders are placed at 1 + Exp(mean) ticks from the reference price
     double meanSize = 10.0;           // size = 1 + Exp(mean), capped at maxSize

@@ -110,12 +110,12 @@ void NoiseTraders::OnInformedTrade(bool priceWillRise, Quantity quantity){
     }else{
         counters_.informedSells++;
     }
-    
+
     SubmitMarketable(side, quantity);
 }
 
 void NoiseTraders::OnJump(bool up){
-    reference_ += up ? 1 : -1;
+    reference_ += up ? config_.jumpSizeTicks : -config_.jumpSizeTicks;
     if(up){
         counters_.jumpsUp++;
     }else{

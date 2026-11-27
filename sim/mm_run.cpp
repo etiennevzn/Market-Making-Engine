@@ -1,6 +1,9 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <fstream>
+#include <iomanip>
+#include <vector>
 
 #include "Exchange.h"
 #include "NaiveMarketMaker.h"
@@ -9,16 +12,69 @@
 #include "Simulator.h"
 #include "StatsCollector.h"
 
-// Usage: mm_run [seed=42] [duration_seconds=300] [offset_ticks=0] [pnl.csv]
-int main(int argc, char* argv[]){
-    NoiseConfig noiseConfig;
-    MarketMakerConfig mmConfig;
-    double durationSeconds = 300.0;
-    const double warmupSeconds = 10.0;
+struct Options{
+    std::uint64_t seed = 42;
+    int seeds = 1;              
+    double duration = 300.0;
+    Price offset = 0;
+    double informed = 0.0;    
+    std::string csv;            
+};
 
-    if(argc > 1) noiseConfig.seed = std::stoull(argv[1]);
-    if(argc > 2) durationSeconds = std::stod(argv[2]);
-    if(argc > 3) mmConfig.offsetTicks = std::stoi(argv[3]);
+void PrintUsage(){
+    std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--informed P] [--csv FILE]\n"
+              << "  --seed N       first seed (default 42)\n"
+              << "  --seeds K      number of seeds: N, N+1, ... (default 1)\n"
+              << "  --duration S   simulated seconds after warm-up (default 300)\n"
+              << "  --offset T     quote offset in ticks (default 0)\n"
+              << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
+              << "  --csv FILE     PnL samples, only used when seeds == 1\n";
+}
+
+Options ParseArgs(int argc, char* argv[]){
+    Options options;
+
+    try{
+        for(int i = 1; i < argc; ++i){
+            const std::string name = argv[i];
+
+            if(name == "--help"){
+                PrintUsage();
+                std::exit(0);
+            }
+
+            if(i + 1 >= argc) throw std::invalid_argument("missing value for " + name);
+            const std::string value = argv[++i];   // consume the value too
+
+            if(name == "--seed") options.seed = std::stoull(value);
+            else if(name == "--seeds") options.seeds = std::stoi(value);
+            else if(name == "--duration") options.duration = std::stod(value);
+            else if(name == "--offset") options.offset = std::stoi(value);
+            else if(name == "--informed") options.informed = std::stod(value);
+            else if(name == "--csv") options.csv = value;
+            else throw std::invalid_argument("unknown option " + name);
+        }
+
+        if(options.seeds < 1) throw std::invalid_argument("--seeds must be at least 1");
+        if(options.informed < 0.0 || options.informed > 1.0) throw std::invalid_argument("--informed must be between 0 and 1");
+        if(options.duration <= 0.0) throw std::invalid_argument("--duration must be positive");
+    }catch(const std::exception& error){
+        std::cerr << "Error: " << error.what() << "\n";
+        PrintUsage();
+        std::exit(1);
+    }
+
+    return options;
+}
+
+struct RunResult{
+    MarketSummary market;
+    PortfolioSummary portfolio;
+    std::vector<PnlSample> samples;
+};
+
+RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds){
+    const double warmupSeconds = 10.0;
 
     Simulator simulator;
     Exchange exchange{simulator};
@@ -36,25 +92,128 @@ int main(int argc, char* argv[]){
     const SimTime end = static_cast<SimTime>((warmupSeconds + durationSeconds) * kSecond);
     simulator.RunUntil(end);
 
-    const MarketSummary market = stats.Summary(end);
-    const PortfolioSummary p = portfolio.Summary();
+    return RunResult{stats.Summary(end), portfolio.Summary(), portfolio.Samples()};
+}
+
+void PrintDetailed(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const RunResult& result){
+    const MarketSummary& market = result.market;
+    const PortfolioSummary& p = result.portfolio;
 
     std::cout << "seed " << noiseConfig.seed << ", " << durationSeconds << " s, quotes " << mmConfig.quoteSize << " lots at mid -/+ offset " << mmConfig.offsetTicks
-              << " tick(s), inventory limit +/-" << mmConfig.maxPosition << "\n\n"
-              << "market   : avg spread " << market.avgSpread << " ticks, " << market.trades << " trades, volume " << market.volume << "\n"
-              << "us       : " << p.fills << " fills, volume " << p.volume << " (" << (market.volume ? 100.0 * static_cast<double>(p.volume) / static_cast<double>(market.volume) : 0.0) << " % of the market)\n"
-              << "position : final " << p.position << ", max |pos| " << p.maxAbsPosition << ", avg |pos| " << p.avgAbsPosition << "\n"
-              << "PnL      : realized " << p.realizedPnl << ", unrealized " << p.unrealizedPnl << ", total " << p.totalPnl << " (ticks x units)\n"
-              << "           per unit traded " << (p.volume ? p.totalPnl / static_cast<double>(p.volume) : 0.0) << " ticks, max drawdown " << p.maxDrawdown << "\n"
-              << "markout  : " << p.markout1s << " ticks/unit after 1 s, " << p.markout5s << " after 5 s  (positive = the price moved our way)\n"
-              << "self-trades: " << p.selfTrades << "\n";
+                << " tick(s), inventory limit +/-" << mmConfig.maxPosition << "\n\n"
+                << "market   : avg spread " << market.avgSpread << " ticks, " << market.trades << " trades, volume " << market.volume << "\n"
+                << "us       : " << p.fills << " fills, volume " << p.volume << " (" << (market.volume ? 100.0 * static_cast<double>(p.volume) / static_cast<double>(market.volume) : 0.0) << " % of the market)\n"
+                << "position : final " << p.position << ", max |pos| " << p.maxAbsPosition << ", avg |pos| " << p.avgAbsPosition << "\n"
+                << "PnL      : realized " << p.realizedPnl << ", unrealized " << p.unrealizedPnl << ", total " << p.totalPnl << " (ticks x units)\n"
+                << "           per unit traded " << (p.volume ? p.totalPnl / static_cast<double>(p.volume) : 0.0) << " ticks, max drawdown " << p.maxDrawdown << "\n"
+                << "markout  : " << p.markout1s << " ticks/unit after 1 s, " << p.markout5s << " after 5 s  (positive = the price moved our way)\n"
+                << "self-trades: " << p.selfTrades << "\n";
+}
 
-    if(argc > 4){
-        std::ofstream csv{argv[4]};
-        csv << "time_s,position,mid,total_pnl\n";
-        for(const auto& s : portfolio.Samples())
-            csv << static_cast<double>(s.time) / static_cast<double>(kSecond) << ',' << s.position << ',' << s.mid << ',' << s.totalPnl << '\n';
-        std::cout << "PnL samples written to " << argv[4] << "\n";
+void PrintSeedLine(std::uint64_t seed, const RunResult& result){
+    const PortfolioSummary& p = result.portfolio;
+
+    const std::ios_base::fmtflags flags = std::cout.flags();
+    const std::streamsize precision = std::cout.precision();
+
+    std::cout << "seed " << std::setw(4) << seed
+              << "  PnL " << std::setw(9) << std::fixed << std::setprecision(1) << p.totalPnl
+              << "  markout1s " << std::setw(7) << std::setprecision(3) << p.markout1s
+              << "  avg|pos| " << std::setw(6) << std::setprecision(1) << p.avgAbsPosition
+              << "  fills " << p.fills << "\n";
+
+    std::cout.flags(flags);
+    std::cout.precision(precision);
+}
+
+void WriteCsv(const std::string& path, const std::vector<PnlSample>& samples){
+    std::ofstream csv{path};
+    if(!csv){
+        std::cerr << "Cannot open " << path << "\n";
+        return;
     }
+
+    csv << "time_s,position,mid,total_pnl\n";
+    for(const auto& s : samples) csv << static_cast<double>(s.time) / static_cast<double>(kSecond) << ',' << s.position << ',' << s.mid << ',' << s.totalPnl << '\n';
+
+    std::cout << "PnL samples written to " << path << "\n";
+}
+
+struct Stat{
+    double mean{};
+    double stdError{};   // écart-type de l'échantillon / sqrt(n)
+};
+
+Stat Aggregate(const std::vector<double>& values){
+    Stat stat;
+    const std::size_t n = values.size();
+    if(n == 0) return stat;
+
+    stat.mean = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(n);
+    if(n < 2) return stat;
+
+    double sumSquares = 0.0;
+    for(const double val : values){
+        sumSquares += (val - stat.mean) * (val - stat.mean);
+    }
+
+    const double variance = sumSquares / static_cast<double>(n - 1);
+    stat.stdError = std::sqrt(variance) / std::sqrt(static_cast<double>(n));
+
+    return stat;
+}
+
+void PrintStat(const std::string& name, const Stat& stat, int precision){
+    const std::ios_base::fmtflags flags = std::cout.flags();
+    const std::streamsize oldPrecision = std::cout.precision();
+
+    std::cout << std::left << std::setw(14) << name << std::right
+              << std::fixed << std::setprecision(precision)
+              << stat.mean << "  +/- " << stat.stdError << "\n";
+
+    std::cout.flags(flags);
+    std::cout.precision(oldPrecision);
+}
+
+int main(int argc, char* argv[]){
+    const Options options = ParseArgs(argc, argv);
+
+    if(options.seeds > 1 && !options.csv.empty()) std::cerr << "Note: --csv is ignored when --seeds > 1\n";
+
+    std::vector<double> pnl, markout1s, avgAbsPosition, fills;
+
+    for(int i = 0; i < options.seeds; ++i){
+        NoiseConfig noiseConfig;
+        noiseConfig.seed = options.seed + i;
+        noiseConfig.informedProbability = options.informed;
+
+        MarketMakerConfig mmConfig;
+        mmConfig.offsetTicks = options.offset;
+
+        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration);
+
+        pnl.push_back(result.portfolio.totalPnl);
+        markout1s.push_back(result.portfolio.markout1s);
+        avgAbsPosition.push_back(result.portfolio.avgAbsPosition);
+        fills.push_back(static_cast<double>(result.portfolio.fills));
+
+        if(options.seeds == 1){
+            PrintDetailed(noiseConfig, mmConfig, options.duration, result);
+            if(!options.csv.empty()) WriteCsv(options.csv, result.samples);
+        }else{
+            PrintSeedLine(noiseConfig.seed, result);
+        }
+    }
+
+    if(options.seeds > 1){
+        std::cout << "\n" << options.seeds << " seeds, informed probability " << options.informed
+                << ", offset " << options.offset << " (mean +/- standard error)\n";
+
+        PrintStat("PnL", Aggregate(pnl), 1);
+        PrintStat("markout 1 s", Aggregate(markout1s), 3);
+        PrintStat("avg |pos|", Aggregate(avgAbsPosition), 1);
+        PrintStat("fills", Aggregate(fills), 0);
+    }
+
     return 0;
 }

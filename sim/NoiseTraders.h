@@ -17,6 +17,11 @@ struct NoiseConfig{
     double meanSize = 10.0;           // size = 1 + Exp(mean), capped at maxSize
     Quantity maxSize = 100;
     Price marketSlippageTicks = 50;   // marketable orders: FillAndKill limit this far beyond the touch
+
+    // Informed traders simulation, they know about price moves before it happens
+    double informedProbability = 0.0;                    // probability of a jump anticipation (0 = informed traders disabled)
+    SimTime informedLeadTime = 200 * kMillisecond;       // how early informed traders are on the price move
+    double informedMeanSize = 20.0;
 };
 
 // Anonymous background flow (ParticipantId 0) that gives the market maker something to trade against:
@@ -41,11 +46,16 @@ private:
 
     void OnLimitArrival(Side side);
     void OnMarketableArrival(Side side);
-    void OnJump();
+    void OnJump(bool up);
+    void OnInformedTrade(bool priceWillRise, Quantity quantity);
+    
+    void SubmitMarketable(Side side, Quantity quantity);
 
     Simulator& simulator_;
     Exchange& exchange_;
     NoiseConfig config_;
     Rng rng_;
+    Rng jumpRng_;     
+    Rng informedRng_;
     Price reference_;
 };

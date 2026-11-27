@@ -8,6 +8,8 @@ NoiseTraders::NoiseTraders(Simulator& simulator, Exchange& exchange, NoiseConfig
     exchange_(exchange),
     config_(config),
     rng_(config.seed),
+    jumpRng_(config.seed ^ 0x9E3779B97F4A7C15ULL),
+    informedRng_(config.seed ^ 0xC2B2AE3D27D4EB4FULL),
     reference_(config.initialFair)
 {}
 
@@ -48,8 +50,22 @@ void NoiseTraders::ScheduleMarketable(Side side){
 
 void NoiseTraders::ScheduleJump(){
     if(config_.jumpRate <= 0) return;
-    simulator_.ScheduleAfter(DelayFor(config_.jumpRate), [this]{
-        OnJump();
+
+    const SimTime delay = DelayFor(config_.jumpRate);
+    const bool up = jumpRng_.Bernoulli(0.5);
+
+    if(config_.informedProbability > 0 && informedRng_.Bernoulli(config_.informedProbability)){
+        const double draw = informedRng_.Exponential(config_.informedMeanSize);
+        const double rawSize = 1.0 + std::min(draw, static_cast<double>(config_.maxSize));
+        const Quantity size = std::min<Quantity>(static_cast<Quantity>(rawSize), config_.maxSize);
+
+        const SimTime tradeDelay = std::max<SimTime>(delay - config_.informedLeadTime, 0);
+    
+        simulator_.ScheduleAfter(tradeDelay, [this, up, size]{ OnInformedTrade(up, size); });
+    }
+
+    simulator_.ScheduleAfter(delay, [this, up]{
+        OnJump(up);
         ScheduleJump();
     });
 }

@@ -10,6 +10,10 @@ if(MINGW)
     add_link_options(-static)
 endif()
 
+if(NOT MSVC)
+    add_compile_options(-Wall -Wextra)
+endif()
+
 # Memory-error detection:  cmake -S . -B build -DENABLE_SANITIZERS=ON
 option(ENABLE_SANITIZERS "Build with AddressSanitizer (+ UBSan on GCC/Clang)" OFF)
 if(ENABLE_SANITIZERS)

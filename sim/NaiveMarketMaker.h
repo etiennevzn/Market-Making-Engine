@@ -6,6 +6,9 @@
 #include "Exchange.h"
 #include "Portfolio.h"
 #include "Simulator.h"
+#include "AvellanedaStoikov.h"
+
+enum class Strategy{ Naive, AvellanedaStoikov };
 
 struct MarketMakerConfig{
     ParticipantId participantId = 1;
@@ -13,6 +16,8 @@ struct MarketMakerConfig{
     Price offsetTicks = 0;                      // 0 = first tick on each side of the mid, 1 = one tick further away, ...
     Quantity quoteSize = 10;
     std::int64_t maxPosition = 200;             // hard inventory limit (units, long or short)
+    Strategy strategy = Strategy::Naive;
+    AvellanedaStoikovParams avellaneda;  
 };
 
 // Deliberately simple: every quoteInterval it looks at the mid of the book and keeps ONE bid and ONE ask around it.

@@ -22,7 +22,11 @@ struct Options{
     Price offset = 0;
     double informed = 0.0;    
     std::string csv;    
-    Price jumpSize = 1;        
+    Price jumpSize = 1;
+    std::string strategy = "naive";   
+    double gamma = 0.01;
+    double sigma = 1.0;
+    double k = 1.5;     
 };
 
 void PrintUsage(){
@@ -33,7 +37,11 @@ void PrintUsage(){
               << "  --offset T     quote offset in ticks (default 0)\n"
               << "  --jump N       size of a reference price jump, in ticks (default 1)\n"
               << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
-              << "  --csv FILE     PnL samples, only used when seeds == 1\n";
+              << "  --csv FILE     PnL samples, only used when seeds == 1\n"
+              << "  --strategy S   naive or as (Avellaneda-Stoikov), default naive\n"
+              << "  --gamma G      risk aversion for 'as' (default 0.01)\n"
+              << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size)\n"
+              << "  --k K          fill intensity decay for 'as' (default 1.5)\n";
 }
 
 Options ParseArgs(int argc, char* argv[]){
@@ -58,12 +66,20 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--informed") options.informed = std::stod(value);
             else if(name == "--csv") options.csv = value;
             else if(name == "--jump") options.jumpSize = std::stoi(value);
+            else if(name == "--strategy") options.strategy = value;
+            else if(name == "--gamma") options.gamma = std::stod(value);
+            else if(name == "--sigma") options.sigma = std::stod(value);
+            else if(name == "--k") options.k = std::stod(value);
             else throw std::invalid_argument("unknown option " + name);
         }
 
         if(options.seeds < 1) throw std::invalid_argument("--seeds must be at least 1");
         if(options.informed < 0.0 || options.informed > 1.0) throw std::invalid_argument("--informed must be between 0 and 1");
         if(options.duration <= 0.0) throw std::invalid_argument("--duration must be positive");
+        if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
+        if(options.strategy != "naive" && options.strategy != "as") throw std::invalid_argument("--strategy must be naive or as");
+        if(options.gamma <= 0 || options.sigma <= 0 || options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
+
     }catch(const std::exception& error){
         std::cerr << "Error: " << error.what() << "\n";
         PrintUsage();
@@ -185,7 +201,6 @@ int main(int argc, char* argv[]){
     const Options options = ParseArgs(argc, argv);
 
     if(options.seeds > 1 && !options.csv.empty()) std::cerr << "Note: --csv is ignored when --seeds > 1\n";
-    if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
 
     std::vector<double> pnl, markout1s, avgAbsPosition, fills;
 
@@ -197,6 +212,13 @@ int main(int argc, char* argv[]){
 
         MarketMakerConfig mmConfig;
         mmConfig.offsetTicks = options.offset;
+
+        if(options.strategy == "as"){
+            mmConfig.strategy = Strategy::AvellanedaStoikov;
+            mmConfig.avellaneda.gamma = options.gamma;
+            mmConfig.avellaneda.sigma = options.sigma;
+            mmConfig.avellaneda.k = options.k;
+        }
 
         const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration);
 
@@ -214,7 +236,8 @@ int main(int argc, char* argv[]){
     }
 
     if(options.seeds > 1){
-        std::cout << "\n" << options.seeds << " seeds, informed probability " << options.informed
+        std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy
+                << ", informed probability " << options.informed
                 << ", jump " << options.jumpSize << ", offset " << options.offset
                 << " (mean +/- standard error)\n";
 
@@ -222,6 +245,10 @@ int main(int argc, char* argv[]){
         PrintStat("markout 1 s", Aggregate(markout1s), 3);
         PrintStat("avg |pos|", Aggregate(avgAbsPosition), 1);
         PrintStat("fills", Aggregate(fills), 0);
+        
+        int negPnlCounter = 0;
+        for(double p : pnl) if(p < 0) negPnlCounter++;
+        std::cout << "Number of negative seeds with a negative PnL: " << negPnlCounter << "/" << options.seeds << "\n";
     }
 
     return 0;

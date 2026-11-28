@@ -23,10 +23,28 @@ void NaiveMarketMaker::Refresh(){
 
     if(bestBid && bestAsk){ // without both sides there is no reference price: we stand aside
         const double mid = 0.5 * (static_cast<double>(*bestBid) + static_cast<double>(*bestAsk));
-        // Symmetric around the mid: the first tick strictly below / above it. (floor/ceil would be asymmetric when the
-        // mid is a whole number: forcing the ask above the bid made us improve the bid but only join the ask, i.e. a buying bias.)
-        const Price bidPrice = static_cast<Price>(std::ceil(mid)) - 1 - config_.offsetTicks;
-        const Price askPrice = static_cast<Price>(std::floor(mid)) + 1 + config_.offsetTicks;
+
+        Price bidPrice = 0;      
+        Price askPrice = 0;
+
+        if(config_.strategy == Strategy::AvellanedaStoikov){
+            const AsQuotes quotes = ComputeAvellanedaStoikov(mid, portfolio_.Position(), config_.avellaneda);
+            
+            bidPrice = static_cast<Price>(std::lround(quotes.bid));
+            askPrice = static_cast<Price>(std::lround(quotes.ask));
+            
+            //Avoid crossing the spread
+            bidPrice = std::min(bidPrice, static_cast<Price>(*bestAsk - 1));
+            askPrice = std::max(askPrice, static_cast<Price>(*bestBid + 1));
+            
+            //Ensure our ask is above our bid
+            if(askPrice <= bidPrice) askPrice = bidPrice + 1;
+        }else{
+            // Symmetric around the mid: the first tick strictly below / above it. (floor/ceil would be asymmetric when the
+            // mid is a whole number: forcing the ask above the bid made us improve the bid but only join the ask, i.e. a buying bias.)
+            bidPrice = static_cast<Price>(std::ceil(mid)) - 1 - config_.offsetTicks;
+            askPrice = static_cast<Price>(std::floor(mid)) + 1 + config_.offsetTicks;
+        }
 
         // inventory limit: the side that would push the position beyond +/- maxPosition shrinks, then disappears
         const std::int64_t position = portfolio_.Position();

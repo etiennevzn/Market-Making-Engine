@@ -1,4 +1,4 @@
-#include "NaiveMarketMaker.h"
+#include "MarketMaker.h"
 
 #include <algorithm>
 #include <cmath>

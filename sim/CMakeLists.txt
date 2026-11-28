@@ -1,4 +1,4 @@
-add_library(sim STATIC NoiseTraders.cpp StatsCollector.cpp Portfolio.cpp NaiveMarketMaker.cpp)
+add_library(sim STATIC NoiseTraders.cpp StatsCollector.cpp Portfolio.cpp MarketMaker.cpp)
 target_include_directories(sim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sim PUBLIC orderbook)
 

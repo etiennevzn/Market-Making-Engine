@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "Exchange.h"
-#include "NaiveMarketMaker.h"
+#include "MarketMaker.h"
 #include "NoiseTraders.h"
 #include "Portfolio.h"
 #include "Simulator.h"

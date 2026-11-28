@@ -15,8 +15,8 @@ void NaiveMarketMaker::Start(SimTime firstRefresh){
 }
 
 void NaiveMarketMaker::Refresh(){
-    const auto bestBid = exchange_.Book().BestBid();
-    const auto bestAsk = exchange_.Book().BestAsk();
+    const auto bestBid = BestBidExcludingOwn();
+    const auto bestAsk = BestAskExcludingOwn();
 
     std::optional<Price> bidTarget, askTarget;
     Quantity bidSize = 0, askSize = 0;
@@ -79,4 +79,38 @@ void NaiveMarketMaker::Place(Side side, Price price, Quantity quantity, Quote& q
         portfolio_.ForgetOrder(id);
         quote.id = 0;
     }
+}
+
+std::optional<Price> NaiveMarketMaker::BestBidExcludingOwn() const{
+    const auto infos = exchange_.Book().GetOrderInfos();
+
+    for(const auto& level : infos.GetBids()){          
+        Quantity quantity = level.quantity_;
+
+        if(bid_.id != 0 && level.price_ == bid_.price){
+            const auto remaining = portfolio_.Remaining(bid_.id);  
+            if(remaining) quantity -= std::min(quantity, *remaining);
+        }
+
+        if(quantity > 0) return level.price_;         
+    }
+
+    return std::nullopt;  
+}
+
+std::optional<Price> NaiveMarketMaker::BestAskExcludingOwn() const{
+    const auto infos = exchange_.Book().GetOrderInfos();
+
+    for(const auto& level : infos.GetAsks()){          
+        Quantity quantity = level.quantity_;
+
+        if(ask_.id != 0 && level.price_ == ask_.price){
+            const auto remaining = portfolio_.Remaining(ask_.id);  
+            if(remaining) quantity -= std::min(quantity, *remaining);
+        }
+
+        if(quantity > 0) return level.price_;         
+    }
+
+    return std::nullopt;  
 }

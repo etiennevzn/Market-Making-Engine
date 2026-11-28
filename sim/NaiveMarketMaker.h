@@ -37,6 +37,8 @@ private:
     bool StillValid(const Quote& quote, std::optional<Price> target, Quantity desired) const;
     void Drop(Quote& quote);
     void Place(Side side, Price price, Quantity quantity, Quote& quote);
+    std::optional<Price> BestBidExcludingOwn() const;
+    std::optional<Price> BestAskExcludingOwn() const;
 
     Simulator& simulator_;
     Exchange& exchange_;

@@ -20,12 +20,7 @@ struct MarketMakerConfig{
     AvellanedaStoikovParams avellaneda;  
 };
 
-// Deliberately simple: every quoteInterval it looks at the mid of the book and keeps ONE bid and ONE ask around it.
-//  - bid = first tick below the mid - offset, ask = first tick above the mid + offset (symmetric, never crossed)
-//  - a quote whose price is still right is left alone, which keeps its place in the queue
-//  - near the inventory limit the quote that would increase the position gets smaller, then disappears
-//  - no view on the price and no inventory skew: this is the baseline the Avellaneda-Stoikov version will be compared to.
-// Known weakness: the mid is computed from the whole book, including our own quotes.
+
 class NaiveMarketMaker{
 public:
     NaiveMarketMaker(Simulator& simulator, Exchange& exchange, Portfolio& portfolio, MarketMakerConfig config);

@@ -27,21 +27,29 @@ struct Options{
     double gamma = 0.01;
     double sigma = 1.0;
     double k = 1.5;     
+    double reprice = 0.0;                              // probability that a resting noise order is requoted after a jump
+    double reaction = NoiseConfig{}.repriceDelaySec;   // mean reaction delay of the requoting, in seconds
+    double lifetime = NoiseConfig{}.meanLifetimeSec;   // mean lifetime of a noise limit order, in seconds
 };
 
 void PrintUsage(){
-    std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P] [--csv FILE]\n"
+    std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P]\n"
+              << "              [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
+              << "              [--reprice P] [--reaction S] [--lifetime S] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
               << "  --seeds K      number of seeds: N, N+1, ... (default 1)\n"
               << "  --duration S   simulated seconds after warm-up (default 300)\n"
-              << "  --offset T     quote offset in ticks (default 0)\n"
+              << "  --offset T     quote offset in ticks, naive strategy only (default 0)\n"
               << "  --jump N       size of a reference price jump, in ticks (default 1)\n"
               << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
-              << "  --csv FILE     PnL samples, only used when seeds == 1\n"
               << "  --strategy S   naive or as (Avellaneda-Stoikov), default naive\n"
               << "  --gamma G      risk aversion for 'as' (default 0.01)\n"
               << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size)\n"
-              << "  --k K          fill intensity decay for 'as' (default 1.5)\n";
+              << "  --k K          fill intensity decay for 'as' (default 1.5)\n"
+              << "  --reprice P    probability that a resting noise order is requoted after a jump, in [0, 1] (default 0)\n"
+              << "  --reaction S   mean reaction delay of the requoting, in seconds (default 0.1)\n"
+              << "  --lifetime S   mean lifetime of a noise limit order, in seconds (default 5)\n"
+              << "  --csv FILE     PnL samples, only used when seeds == 1\n";
 }
 
 Options ParseArgs(int argc, char* argv[]){
@@ -70,6 +78,9 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--gamma") options.gamma = std::stod(value);
             else if(name == "--sigma") options.sigma = std::stod(value);
             else if(name == "--k") options.k = std::stod(value);
+            else if(name == "--reprice") options.reprice = std::stod(value);
+            else if(name == "--reaction") options.reaction = std::stod(value);
+            else if(name == "--lifetime") options.lifetime = std::stod(value);
             else throw std::invalid_argument("unknown option " + name);
         }
 
@@ -79,6 +90,9 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
         if(options.strategy != "naive" && options.strategy != "as") throw std::invalid_argument("--strategy must be naive or as");
         if(options.gamma <= 0 || options.sigma <= 0 || options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
+        if(options.reprice < 0.0 || options.reprice > 1.0) throw std::invalid_argument("--reprice must be between 0 and 1");
+        if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
+        if(options.lifetime <= 0.0) throw std::invalid_argument("--lifetime must be positive");
 
     }catch(const std::exception& error){
         std::cerr << "Error: " << error.what() << "\n";
@@ -209,6 +223,9 @@ int main(int argc, char* argv[]){
         noiseConfig.jumpSizeTicks = options.jumpSize;
         noiseConfig.seed = options.seed + i;
         noiseConfig.informedProbability = options.informed;
+        noiseConfig.repriceProbability = options.reprice;
+        noiseConfig.repriceDelaySec = options.reaction;
+        noiseConfig.meanLifetimeSec = options.lifetime;
 
         MarketMakerConfig mmConfig;
         mmConfig.offsetTicks = options.offset;
@@ -237,9 +254,11 @@ int main(int argc, char* argv[]){
 
     if(options.seeds > 1){
         std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy
-                << ", informed probability " << options.informed
-                << ", jump " << options.jumpSize << ", offset " << options.offset
-                << " (mean +/- standard error)\n";
+                  << ", informed probability " << options.informed
+                  << ", jump " << options.jumpSize << ", offset " << options.offset
+                  << ", lifetime " << options.lifetime << " s, requoting " << options.reprice;
+        if(options.reprice > 0.0) std::cout << " (reaction " << options.reaction << " s)";
+        std::cout << " (mean +/- standard error)\n";
 
         PrintStat("PnL", Aggregate(pnl), 1);
         PrintStat("markout 1 s", Aggregate(markout1s), 3);

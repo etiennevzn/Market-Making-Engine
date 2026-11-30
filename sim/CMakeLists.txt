@@ -19,7 +19,7 @@ if(BUILD_TESTING)
         FetchContent_MakeAvailable(googletest)
     endif()
 
-    add_executable(sim_tests tests/sim_tests.cpp tests/portfolio_tests.cpp tests/informed_tests.cpp tests/as_tests.cpp)
+    add_executable(sim_tests tests/sim_tests.cpp tests/portfolio_tests.cpp tests/informed_tests.cpp tests/as_tests.cpp tests/reprice_tests.cpp)
     target_link_libraries(sim_tests PRIVATE sim gtest gtest_main)
 
     include(GoogleTest)

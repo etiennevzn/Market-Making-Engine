@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 #include "Exchange.h"
 #include "MarketMaker.h"
@@ -30,12 +31,14 @@ struct Options{
     double reprice = 0.0;                              // probability that a resting noise order is requoted after a jump
     double reaction = NoiseConfig{}.repriceDelaySec;   // mean reaction delay of the requoting, in seconds
     double lifetime = NoiseConfig{}.meanLifetimeSec;   // mean lifetime of a noise limit order, in seconds
+    double quoteInterval = static_cast<double>(MarketMakerConfig{}.quoteInterval) / static_cast<double>(kMillisecond);   // market maker quote refresh interval, in milliseconds
 };
 
 void PrintUsage(){
     std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P]\n"
               << "              [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
-              << "              [--reprice P] [--reaction S] [--lifetime S] [--csv FILE]\n"
+              << "              [--reprice P] [--reaction S] [--lifetime S]\n"
+              << "              [--quote-interval MS] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
               << "  --seeds K      number of seeds: N, N+1, ... (default 1)\n"
               << "  --duration S   simulated seconds after warm-up (default 300)\n"
@@ -49,7 +52,8 @@ void PrintUsage(){
               << "  --reprice P    probability that a resting noise order is requoted after a jump, in [0, 1] (default 0)\n"
               << "  --reaction S   mean reaction delay of the requoting, in seconds (default 0.1)\n"
               << "  --lifetime S   mean lifetime of a noise limit order, in seconds (default 5)\n"
-              << "  --csv FILE     PnL samples, only used when seeds == 1\n";
+              << "  --csv FILE     PnL samples, only used when seeds == 1\n"
+              << "  --quote-interval MS  how often the market maker reviews its quotes, in milliseconds (default 100)\n";
 }
 
 Options ParseArgs(int argc, char* argv[]){
@@ -81,6 +85,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--reprice") options.reprice = std::stod(value);
             else if(name == "--reaction") options.reaction = std::stod(value);
             else if(name == "--lifetime") options.lifetime = std::stod(value);
+            else if(name == "--quote-interval") options.quoteInterval = std::stod(value);
             else throw std::invalid_argument("unknown option " + name);
         }
 
@@ -93,6 +98,7 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.reprice < 0.0 || options.reprice > 1.0) throw std::invalid_argument("--reprice must be between 0 and 1");
         if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
         if(options.lifetime <= 0.0) throw std::invalid_argument("--lifetime must be positive");
+        if(options.quoteInterval <= 0.0) throw std::invalid_argument("--quote-interval must be positive");
 
     }catch(const std::exception& error){
         std::cerr << "Error: " << error.what() << "\n";
@@ -229,6 +235,7 @@ int main(int argc, char* argv[]){
 
         MarketMakerConfig mmConfig;
         mmConfig.offsetTicks = options.offset;
+        mmConfig.quoteInterval = std::max<SimTime>(1, std::llround(options.quoteInterval * static_cast<double>(kMillisecond)));
 
         if(options.strategy == "as"){
             mmConfig.strategy = Strategy::AvellanedaStoikov;
@@ -258,7 +265,8 @@ int main(int argc, char* argv[]){
                   << ", jump " << options.jumpSize << ", offset " << options.offset
                   << ", lifetime " << options.lifetime << " s, requoting " << options.reprice;
         if(options.reprice > 0.0) std::cout << " (reaction " << options.reaction << " s)";
-        std::cout << " (mean +/- standard error)\n";
+        std::cout << ", market maker refresh " << options.quoteInterval << " ms"
+                  << " (mean +/- standard error)\n";
 
         PrintStat("PnL", Aggregate(pnl), 1);
         PrintStat("markout 1 s", Aggregate(markout1s), 3);

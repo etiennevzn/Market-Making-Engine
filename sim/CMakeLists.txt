@@ -2,9 +2,6 @@ add_library(sim STATIC NoiseTraders.cpp StatsCollector.cpp Portfolio.cpp MarketM
 target_include_directories(sim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sim PUBLIC orderbook)
 
-add_executable(sim_run main.cpp)
-target_link_libraries(sim_run PRIVATE sim)
-
 add_executable(mm_run mm_run.cpp)
 target_link_libraries(mm_run PRIVATE sim)
 

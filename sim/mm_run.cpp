@@ -183,7 +183,7 @@ void WriteCsv(const std::string& path, const std::vector<PnlSample>& samples){
 
 struct Stat{
     double mean{};
-    double stdError{};   // écart-type de l'échantillon / sqrt(n)
+    double stdError{};   // sample standard deviation / sqrt(n)
 };
 
 Stat Aggregate(const std::vector<double>& values){

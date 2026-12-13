@@ -150,6 +150,7 @@ The main limitation of the current setup is the order flow. Arrivals and cancell
 
 Other things on the list:
 
+- Estimate by Monte Carlo the probability that a limit order placed at the best bid is executed before the mid-price moves, as a function of the initial bid/ask queue sizes (see §2.5 and Fig. 9 of Huang, Lehalle & Rosenbaum, 2014), and compare it with the one obtained under a Poisson model.
 - calibrating the flow parameters (and the AS `σ` and `k`) on real market data instead of picking them by hand
 - a time-decreasing horizon `T - t` for Avellaneda-Stoikov, and comparing it with the constant-horizon version
 - latency on the market maker's side (order acknowledgement and cancellation delays)

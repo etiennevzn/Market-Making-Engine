@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "MarketMaker.h"
 #include "NoiseTraders.h"
 #include "Portfolio.h"
+#include "QueueReactiveTraders.h"
 #include "Simulator.h"
 #include "StatsCollector.h"
 
@@ -24,7 +26,8 @@ struct Options{
     double informed = 0.0;    
     std::string csv;    
     Price jumpSize = 1;
-    std::string strategy = "naive";   
+    std::string strategy = "naive";
+    std::string market = "noise";                      // background order flow: noise (NoiseTraders) or qr (queue-reactive)
     double gamma = 0.01;
     double sigma = 1.0;
     double k = 1.5;     
@@ -36,7 +39,7 @@ struct Options{
 
 void PrintUsage(){
     std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P]\n"
-              << "              [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
+              << "              [--market M] [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
               << "              [--reprice P] [--reaction S] [--lifetime S]\n"
               << "              [--quote-interval MS] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
@@ -45,6 +48,8 @@ void PrintUsage(){
               << "  --offset T     quote offset in ticks, naive strategy only (default 0)\n"
               << "  --jump N       size of a reference price jump, in ticks (default 1)\n"
               << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
+              << "  --market M     background flow: noise (default) or qr (queue-reactive Model I, fixed reference price;\n"
+              << "                 --jump, --informed, --reprice, --reaction and --lifetime only apply to noise)\n"
               << "  --strategy S   naive or as (Avellaneda-Stoikov), default naive\n"
               << "  --gamma G      risk aversion for 'as' (default 0.01)\n"
               << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size)\n"
@@ -79,6 +84,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--csv") options.csv = value;
             else if(name == "--jump") options.jumpSize = std::stoi(value);
             else if(name == "--strategy") options.strategy = value;
+            else if(name == "--market") options.market = value;
             else if(name == "--gamma") options.gamma = std::stod(value);
             else if(name == "--sigma") options.sigma = std::stod(value);
             else if(name == "--k") options.k = std::stod(value);
@@ -94,6 +100,7 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.duration <= 0.0) throw std::invalid_argument("--duration must be positive");
         if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
         if(options.strategy != "naive" && options.strategy != "as") throw std::invalid_argument("--strategy must be naive or as");
+        if(options.market != "noise" && options.market != "qr") throw std::invalid_argument("--market must be noise or qr");
         if(options.gamma <= 0 || options.sigma <= 0 || options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
         if(options.reprice < 0.0 || options.reprice > 1.0) throw std::invalid_argument("--reprice must be between 0 and 1");
         if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
@@ -115,18 +122,29 @@ struct RunResult{
     std::vector<PnlSample> samples;
 };
 
-RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds){
+// market == "qr": the queue-reactive flow replaces the noise traders (same seed); otherwise the noise traders run.
+RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const std::string& market){
     const double warmupSeconds = 10.0;
 
     Simulator simulator;
     Exchange exchange{simulator};
-    NoiseTraders noise{simulator, exchange, noiseConfig};
+    std::optional<NoiseTraders> noise;
+    std::optional<QueueReactiveTraders> queueReactive;
+    if(market == "qr"){
+        QueueReactiveConfig qrConfig;
+        qrConfig.seed = noiseConfig.seed;
+        qrConfig.bestBidPrice = noiseConfig.initialFair;
+        queueReactive.emplace(simulator, exchange, qrConfig);
+    }else{
+        noise.emplace(simulator, exchange, noiseConfig);
+    }
     StatsCollector stats{simulator, exchange, static_cast<SimTime>(warmupSeconds * kSecond)};
     Portfolio portfolio{simulator, exchange};
     NaiveMarketMaker maker{simulator, exchange, portfolio, mmConfig};
 
     const SimTime start = static_cast<SimTime>(warmupSeconds * kSecond);
-    noise.Start();
+    if(noise) noise->Start();
+    if(queueReactive) queueReactive->Start();
     stats.Start();
     maker.Start(start);
     simulator.Schedule(start, [&]{ portfolio.StartSampling(kSecond); });
@@ -244,7 +262,7 @@ int main(int argc, char* argv[]){
             mmConfig.avellaneda.k = options.k;
         }
 
-        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration);
+        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration, options.market);
 
         pnl.push_back(result.portfolio.totalPnl);
         markout1s.push_back(result.portfolio.markout1s);
@@ -260,11 +278,15 @@ int main(int argc, char* argv[]){
     }
 
     if(options.seeds > 1){
-        std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy
-                  << ", informed probability " << options.informed
-                  << ", jump " << options.jumpSize << ", offset " << options.offset
-                  << ", lifetime " << options.lifetime << " s, requoting " << options.reprice;
-        if(options.reprice > 0.0) std::cout << " (reaction " << options.reaction << " s)";
+        std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy;
+        if(options.market == "qr"){   // the noise-flow parameters do not apply
+            std::cout << ", queue-reactive market, offset " << options.offset;
+        }else{
+            std::cout << ", informed probability " << options.informed
+                      << ", jump " << options.jumpSize << ", offset " << options.offset
+                      << ", lifetime " << options.lifetime << " s, requoting " << options.reprice;
+            if(options.reprice > 0.0) std::cout << " (reaction " << options.reaction << " s)";
+        }
         std::cout << ", market maker refresh " << options.quoteInterval << " ms"
                   << " (mean +/- standard error)\n";
 

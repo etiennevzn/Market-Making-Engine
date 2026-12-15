@@ -30,9 +30,6 @@ add_library(orderbook STATIC Orderbook.cpp)
 target_include_directories(orderbook PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(orderbook PUBLIC Threads::Threads)
 
-add_executable(orderbook_demo main.cpp)
-target_link_libraries(orderbook_demo PRIVATE orderbook)
-
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(OrderbookTest)

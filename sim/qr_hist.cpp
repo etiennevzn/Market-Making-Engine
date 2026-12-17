@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -22,14 +23,19 @@ struct Options{
     double duration = 20'000.0;   // simulated seconds after warm-up
     double warmup = 100.0;
     double threshold = 1e-3;      // rows are printed while pi(n) or an empirical value exceeds it
+    std::string csv;              // if set, every n from 0 to kCsvMaxN is also written to this file
 };
 
+constexpr std::size_t kCsvMaxN = 100;   // Fig. 3 of the paper stops at 50 AES; the extra rows show the tails
+
 void PrintUsage(){
-    std::cerr << "Usage: qr_hist [--seed N] [--duration S] [--warmup S] [--threshold P]\n"
+    std::cerr << "Usage: qr_hist [--seed N] [--duration S] [--warmup S] [--threshold P] [--csv FILE]\n"
               << "  --seed N       seed of the flow (default 42)\n"
               << "  --duration S   simulated seconds measured after the warm-up (default 20000)\n"
               << "  --warmup S     simulated seconds discarded at the start (default 100)\n"
-              << "  --threshold P  smallest probability printed (default 0.001)\n";
+              << "  --threshold P  smallest probability printed (default 0.001)\n"
+              << "  --csv FILE     also write level,n,pi,sim_bid,sim_ask,sim for n = 0.." << kCsvMaxN << "\n"
+              << "                 (sim = bid and ask pooled, as the paper aggregates Q-i and Qi)\n";
 }
 
 Options ParseArgs(int argc, char* argv[]){
@@ -45,6 +51,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--duration") options.duration = std::stod(value);
             else if(name == "--warmup") options.warmup = std::stod(value);
             else if(name == "--threshold") options.threshold = std::stod(value);
+            else if(name == "--csv") options.csv = value;
             else throw std::invalid_argument("unknown option " + name);
         }
         if(options.duration <= 0.0 || options.warmup < 0.0) throw std::invalid_argument("durations must be positive");
@@ -77,6 +84,31 @@ double TotalVariation(const std::vector<double>& p, const std::vector<double>& q
     double sum = 0.0;
     for(std::size_t n = 0; n < std::max(p.size(), q.size()); ++n) sum += std::abs(At(p, n) - At(q, n));
     return 0.5 * sum;
+}
+
+// One row per (level, n). Plain comma-separated values with '.' decimals, for scripts; Excel with a French locale
+// expects ';' and ',' and must import it through Data > From Text/CSV.
+void WriteCsv(const std::string& path, const QueueReactiveTraders& flow){
+    std::ofstream csv{path};
+    if(!csv){
+        std::cerr << "Cannot open " << path << "\n";
+        std::exit(1);
+    }
+
+    csv << "level,n,pi,sim_bid,sim_ask,sim\n" << std::setprecision(10);
+    for(int level = 1; level <= QueueReactiveTraders::kLevels; ++level){
+        const std::vector<double>& pi = flow.Stationary(level);
+        const std::vector<double> bid = Normalise(flow.OccupancyTime(Side::Buy, level));
+        const std::vector<double> ask = Normalise(flow.OccupancyTime(Side::Sell, level));
+
+        // Both sides are measured over the same duration, so pooling them is the mean of the two distributions.
+        for(std::size_t n = 0; n <= kCsvMaxN; ++n){
+            csv << level << ',' << n << ',' << At(pi, n) << ',' << At(bid, n) << ',' << At(ask, n) << ','
+                << 0.5 * (At(bid, n) + At(ask, n)) << '\n';
+        }
+    }
+
+    std::cout << "\nDistributions written to " << path << "\n";
 }
 
 } // namespace
@@ -121,5 +153,6 @@ int main(int argc, char* argv[]){
                   << TotalVariation(bid, pi) << " / " << TotalVariation(ask, pi) << "\n";
     }
 
+    if(!options.csv.empty()) WriteCsv(options.csv, flow);
     return 0;
 }

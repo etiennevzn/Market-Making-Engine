@@ -41,7 +41,7 @@ TITLES = {1: "First limit", 2: "Second limit", 3: "Third limit"}
 DESCRIPTION = (
     "Red: stationary distribution $\\pi(n)$ of Model I, computed in closed form from the intensities (no simulation).  "
     "Blue: share of time the simulated queue spends at each size.\n"
-    "The two curves are computed independently and only share the intensities: their overlap shows that the simulator "
+    "The two curves are computed independently and only share the intensities. Their overlap shows that the simulator "
     "reproduces Model I. It does not test the model against real market data."
 )
 X_MAX = 50    # axes of the paper's figure

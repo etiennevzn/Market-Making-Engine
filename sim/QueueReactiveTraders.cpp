@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 
@@ -11,59 +12,64 @@ enum RateType{ kLimit = 0, kCancel = 1, kMarket = 2 };
 
 } // namespace
 
-double QueueIntensityParams::Limit(int n) const{
-    if(n < 0) return 0.0;
-    if(n == 0 && limitRateAtZero >= 0.0) return limitRateAtZero;
-    if(n < limitKnee) return limitRate;
-    return limitRate * std::exp(-static_cast<double>(n - limitKnee) / limitDecay);
+double IntensityCurve::operator()(int n) const{
+    if(points.empty()) return 0.0;
+    if(n <= points.front().first) return points.front().second;
+    if(n >= points.back().first) return points.back().second;
+
+    // First point strictly to the right of n, then linear interpolation with the one before it.
+    const auto right = std::upper_bound(points.begin(), points.end(), n,
+                                        [](int value, const std::pair<int, double>& point){ return value < point.first; });
+    const auto left = std::prev(right);
+    const double t = static_cast<double>(n - left->first) / static_cast<double>(right->first - left->first);
+    return left->second + t * (right->second - left->second);
 }
 
-double QueueIntensityParams::Cancel(int n) const{
-    if(n <= 0) return 0.0;
-    const double x = static_cast<double>(n);
-    return cancelMax * (1.0 - std::exp(-x / cancelScale)) + cancelSlope * x;
-}
-
-double QueueIntensityParams::Market(int n) const{
-    if(n <= 0 || marketRate <= 0.0) return 0.0;
-    return marketRate * std::exp(-static_cast<double>(n - 1) / marketDecay);
-}
-
+// All values are read on Fig. 2 of Huang, Lehalle & Rosenbaum (2014), France Telecom, in events per second,
+// queue sizes in AES. Points are denser where the curves move fast (small n).
 std::array<QueueIntensityParams, 3> DefaultQueueIntensities(){
     std::array<QueueIntensityParams, 3> levels;
 
-    // Level 1: the busiest queue, the only one hit by market orders; lower insertion rate when empty.
-    levels[0].limitRate = 1.0;
-    levels[0].limitRateAtZero = 0.6;
-    levels[0].limitKnee = 4;
-    levels[0].limitDecay = 4.0;
-    levels[0].cancelMax = 0.8;
-    levels[0].cancelScale = 2.0;
-    levels[0].cancelSlope = 0.0;
-    levels[0].marketRate = 0.5;
-    levels[0].marketDecay = 3.0;
+    // ---- Insertion (left panel of Fig. 2)
+    // Q+-1: about constant, with a much smaller value at n = 0 (posting alone in an empty best queue is risky).
+    levels[0].limit.points = {{0, 0.27}, {1, 0.62}, {2, 0.57}, {4, 0.57}, {6, 0.60}, {10, 0.67}, {14, 0.72},
+                              {18, 0.75}, {25, 0.74}, {30, 0.70}, {40, 0.67}, {50, 0.68}};
+    // Q+-2: very high at n = 0 (traders post in a small second queue to gain priority), then decreasing.
+    levels[1].limit.points = {{0, 2.85}, {1, 1.27}, {2, 0.92}, {3, 0.83}, {4, 0.76}, {6, 0.71}, {8, 0.65},
+                              {10, 0.60}, {12, 0.55}, {15, 0.50}, {20, 0.46}, {30, 0.44}, {40, 0.50}, {50, 0.54}};
+    // Q+-3: same behaviour as Q+-2, with a faster decrease.
+    levels[2].limit.points = {{0, 3.12}, {1, 0.95}, {2, 0.65}, {3, 0.55}, {4, 0.48}, {5, 0.45}, {10, 0.45},
+                              {15, 0.41}, {20, 0.42}, {25, 0.44}, {30, 0.48}, {35, 0.53}, {40, 0.57}, {50, 0.58}};
 
-    // Level 2: no market orders, so cancellations alone balance insertions: larger queues.
-    levels[1].limitRate = 0.9;
-    levels[1].limitKnee = 6;
-    levels[1].limitDecay = 5.0;
-    levels[1].cancelMax = 0.6;
-    levels[1].cancelScale = 3.0;
-    levels[1].cancelSlope = 0.02;
+    // ---- Cancellation (middle panel)
+    // Q+-1: increasing and concave up to n ~ 20, then flat / slightly decreasing.
+    levels[0].cancel.points = {{1, 0.225}, {2, 0.39}, {3, 0.46}, {4, 0.50}, {5, 0.54}, {6, 0.58}, {8, 0.655},
+                               {10, 0.71}, {12, 0.765}, {14, 0.80}, {16, 0.83}, {20, 0.86}, {25, 0.85}, {30, 0.82},
+                               {40, 0.79}, {50, 0.72}};
+    // Q+-2: reaches its plateau (~0.57) very quickly.
+    levels[1].cancel.points = {{1, 0.43}, {2, 0.51}, {3, 0.56}, {5, 0.59}, {8, 0.595}, {10, 0.585}, {15, 0.56},
+                               {20, 0.55}, {30, 0.54}, {40, 0.58}, {50, 0.61}};
+    // Q+-3: large at n = 1 (traders alone in the queue cancel quickly), then almost linear.
+    // The last point (n = 100) is NOT on the figure: it extends the linear trend (~0.006 /s per AES) beyond n = 50.
+    levels[2].cancel.points = {{1, 0.50}, {2, 0.285}, {4, 0.31}, {6, 0.35}, {8, 0.375}, {10, 0.38}, {15, 0.405},
+                               {20, 0.44}, {25, 0.48}, {30, 0.515}, {35, 0.56}, {40, 0.595}, {50, 0.62}, {100, 0.92}};
 
-    // Level 3: cancellations roughly linear in the queue size.
-    levels[2].limitRate = 0.8;
-    levels[2].limitKnee = 8;
-    levels[2].limitDecay = 6.0;
-    levels[2].cancelMax = 0.3;
-    levels[2].cancelScale = 3.0;
-    levels[2].cancelSlope = 0.06;
+    // ---- Market orders (right panel): only at Q+-1, peak at n = 1 then fast decrease to a floor of ~0.07.
+    levels[0].market.points = {{1, 0.247}, {2, 0.194}, {3, 0.151}, {4, 0.121}, {5, 0.104}, {6, 0.094}, {7, 0.088},
+                               {8, 0.082}, {10, 0.075}, {12, 0.073}, {20, 0.072}, {30, 0.075}, {40, 0.09}, {50, 0.095}};
 
     return levels;
 }
 
 std::vector<double> StationaryDistribution(const QueueIntensityParams& params, int nMax){
     if(nMax < 0) throw std::invalid_argument("StationaryDistribution: nMax must be non-negative");
+    for(const IntensityCurve* curve : {&params.limit, &params.cancel, &params.market}){
+        for(std::size_t i = 0; i < curve->points.size(); ++i){
+            if(curve->points[i].second < 0.0) throw std::invalid_argument("StationaryDistribution: intensities must be non-negative");
+            if(i > 0 && curve->points[i].first <= curve->points[i - 1].first)
+                throw std::invalid_argument("StationaryDistribution: curve points must have strictly increasing n");
+        }
+    }
 
     std::vector<double> pi(static_cast<std::size_t>(nMax) + 1, 0.0);
     pi[0] = 1.0;   // unnormalised: pi(n) = prod_{j<n} rho(j)

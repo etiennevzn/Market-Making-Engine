@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Exchange.h"
@@ -20,36 +21,34 @@
 // every event adds or removes exactly one unit, and one unit is one real order of `aesVolume`.
 // Each queue evolves as a birth-death process whose intensities depend only on its own size n.
 
-// Intensities of one queue, in events per second, as functions of its size n (in AES).
-// Qualitative shapes follow Fig. 2 of the paper:
-//   - insertion   lambdaL(n): constant up to `limitKnee`, then exponentially decreasing (crowded queues attract
-//                 fewer new orders). `limitRateAtZero` (if >= 0) overrides the value at n = 0: at level 1 an empty
-//                 best queue means a wider spread, and with a fixed reference price we keep it lower than the
-//                 plateau (an empty best limit is refilled, but not instantly).
-//   - cancellation lambdaC(n): 0 at n = 0, increasing then saturating at `cancelMax`, plus a linear part
-//                 `cancelSlope * n` (used at level 3, where cancellations are roughly proportional to the queue size).
-//   - market      lambdaM(n): 0 at n = 0, then decreasing with n. Only used at level 1 (see below).
-struct QueueIntensityParams{
-    double limitRate = 1.0;          // plateau of the insertion intensity
-    double limitRateAtZero = -1.0;   // insertion intensity at n = 0 (negative: use the plateau)
-    int limitKnee = 4;               // insertion is constant for n < limitKnee
-    double limitDecay = 4.0;         // then decreases as exp(-(n - limitKnee) / limitDecay)
+// The paper gives no formula for the intensities: it estimates them point by point from market data (one value per
+// queue size n, Fig. 2). We therefore describe each intensity as a curve through (n, value) points, joined by straight
+// lines: the defaults are values read on Fig. 2, so every number can be checked against the figure.
+// Before the first point the curve keeps its first value, after the last point it keeps its last value.
+struct IntensityCurve{
+    std::vector<std::pair<int, double>> points;   // (queue size in AES, events per second), n strictly increasing
 
-    double cancelMax = 0.8;          // saturation level of the cancellation intensity
-    double cancelScale = 2.0;        // n at which the saturating part reaches 63% of cancelMax
-    double cancelSlope = 0.0;        // linear part, per AES
-
-    double marketRate = 0.0;         // market order intensity at n = 1 (0 = no market orders on this queue)
-    double marketDecay = 3.0;        // then decreases as exp(-(n - 1) / marketDecay)
-
-    double Limit(int n) const;
-    double Cancel(int n) const;
-    double Market(int n) const;
+    double operator()(int n) const;   // 0 if there is no point
 };
 
-// Default intensities for levels 1, 2, 3 (identical on both sides: bid/ask symmetry).
-// Market orders only hit level 1: a market order is a FillAndKill limited to the price of Q+-1, so it never
-// sweeps deeper levels. (The paper also has market orders at Q+-2 when Q+-1 is empty; left out to keep Model I simple.)
+// Intensities of one queue, in events per second, as functions of its size n (in AES).
+// Cancellations and market orders are 0 at n = 0 whatever the curve says (there is nothing to remove).
+struct QueueIntensityParams{
+    IntensityCurve limit;    // lambdaL(n)
+    IntensityCurve cancel;   // lambdaC(n)
+    IntensityCurve market;   // lambdaM(n), empty = no market orders on this queue
+
+    double Limit(int n) const {return n < 0 ? 0.0 : limit(n);}
+    double Cancel(int n) const {return n <= 0 ? 0.0 : cancel(n);}
+    double Market(int n) const {return n <= 0 ? 0.0 : market(n);}
+};
+
+// Default intensities for levels 1, 2, 3 (identical on both sides: bid/ask symmetry), read on Fig. 2 of the paper
+// (France Telecom). See the .cpp for the points and the two departures from the figure:
+//   - market orders only hit level 1 (the paper measures at most 0.02 /s at Q+-2 and Q+-3): a market order is a
+//     FillAndKill limited to the price of Q+-1, so it never sweeps deeper levels;
+//   - beyond n = 50 (the end of the figure) the cancellation at level 3 keeps growing linearly, as the paper describes
+//     it; a flat extension would give lambdaC ~ lambdaL there and an almost infinite queue.
 std::array<QueueIntensityParams, 3> DefaultQueueIntensities();
 
 struct QueueReactiveConfig{

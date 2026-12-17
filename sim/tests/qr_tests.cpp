@@ -56,16 +56,11 @@ bool IsConsistent(const Orderbook& book){
     return bids.empty() || asks.empty() || bids.front().price_ < asks.front().price_;
 }
 
-// Constant outflow: cancelScale -> 0 makes the saturating part equal to cancelMax for every n >= 1.
+// Constant insertion and cancellation rates (a single point = a flat curve), no market orders.
 QueueIntensityParams ConstantRates(double limit, double cancel){
     QueueIntensityParams params;
-    params.limitRate = limit;
-    params.limitRateAtZero = -1.0;
-    params.limitKnee = 1'000'000;
-    params.cancelMax = cancel;
-    params.cancelScale = 1e-12;
-    params.cancelSlope = 0.0;
-    params.marketRate = 0.0;
+    params.limit.points = {{0, limit}};
+    params.cancel.points = {{1, cancel}};
     return params;
 }
 
@@ -112,9 +107,9 @@ TEST(QueueReactiveStationary, GeometricCase){
 //   lambdaL(0) = 1, lambdaL(1) = 2, lambdaC(n) = 1 + n  =>  rho(0) = 1/2, rho(1) = 2/3
 //   unnormalised (1, 1/2, 1/3), sum 11/6  =>  pi = (6/11, 3/11, 2/11)
 TEST(QueueReactiveStationary, HandCheckedThreeStates){
-    QueueIntensityParams params = ConstantRates(2.0, 1.0);
-    params.limitRateAtZero = 1.0;
-    params.cancelSlope = 1.0;
+    QueueIntensityParams params;
+    params.limit.points = {{0, 1.0}, {1, 2.0}};
+    params.cancel.points = {{1, 2.0}, {2, 3.0}};
 
     const std::vector<double> pi = StationaryDistribution(params, 2);
     ASSERT_EQ(pi.size(), 3u);
@@ -126,15 +121,54 @@ TEST(QueueReactiveStationary, HandCheckedThreeStates){
 // Market orders also drain the queue: they enter the denominator like cancellations.
 TEST(QueueReactiveStationary, MarketOrdersCountInTheOutflow){
     QueueIntensityParams params = ConstantRates(1.0, 1.0);
-    params.marketRate = 1.0;
-    params.marketDecay = 1e12;   // market rate constant up to ~1e-11
+    params.market.points = {{1, 1.0}};
 
     const std::vector<double> pi = StationaryDistribution(params, 60);
-    for(int n = 0; n <= 10; ++n) EXPECT_NEAR(pi[n], std::pow(0.5, n + 1), 1e-9);
+    for(int n = 0; n <= 10; ++n) EXPECT_NEAR(pi[n], std::pow(0.5, n + 1), 1e-15);
 }
 
 TEST(QueueReactiveStationary, RejectsZeroOutflow){
     EXPECT_THROW(StationaryDistribution(ConstantRates(1.0, 0.0), 10), std::invalid_argument);
+}
+
+TEST(QueueReactiveStationary, RejectsUnsortedCurvePoints){
+    QueueIntensityParams params = ConstantRates(1.0, 1.0);
+    params.cancel.points = {{1, 1.0}, {5, 2.0}, {3, 1.5}};
+    EXPECT_THROW(StationaryDistribution(params, 10), std::invalid_argument);
+}
+
+// Straight lines between the points, flat before the first one and after the last one.
+TEST(QueueReactiveStationary, CurveInterpolatesLinearly){
+    const IntensityCurve curve{{{2, 1.0}, {6, 3.0}, {10, 2.0}}};
+    EXPECT_DOUBLE_EQ(curve(0), 1.0);
+    EXPECT_DOUBLE_EQ(curve(2), 1.0);
+    EXPECT_DOUBLE_EQ(curve(3), 1.5);
+    EXPECT_DOUBLE_EQ(curve(6), 3.0);
+    EXPECT_DOUBLE_EQ(curve(8), 2.5);
+    EXPECT_DOUBLE_EQ(curve(10), 2.0);
+    EXPECT_DOUBLE_EQ(curve(1000), 2.0);
+    EXPECT_DOUBLE_EQ(IntensityCurve{}(5), 0.0);
+
+    // Cancellations and market orders are 0 on an empty queue, whatever the curve says.
+    QueueIntensityParams params;
+    params.cancel = curve;
+    params.market = curve;
+    EXPECT_DOUBLE_EQ(params.Cancel(0), 0.0);
+    EXPECT_DOUBLE_EQ(params.Market(0), 0.0);
+}
+
+// The default curves reproduce the values read on Fig. 2 of the paper at a few checkpoints.
+TEST(QueueReactiveStationary, DefaultsFollowFigure2){
+    const auto levels = DefaultQueueIntensities();
+    EXPECT_DOUBLE_EQ(levels[0].Limit(0), 0.27);    // Q+-1: low insertion on an empty best queue...
+    EXPECT_DOUBLE_EQ(levels[0].Limit(18), 0.75);   // ...then roughly constant
+    EXPECT_DOUBLE_EQ(levels[1].Limit(0), 2.85);    // Q+-2, Q+-3: very high at 0, then decreasing
+    EXPECT_DOUBLE_EQ(levels[2].Limit(0), 3.12);
+    EXPECT_DOUBLE_EQ(levels[0].Cancel(20), 0.86);  // Q+-1 cancellation plateau
+    EXPECT_DOUBLE_EQ(levels[2].Cancel(1), 0.50);   // Q+-3 spike at n = 1
+    EXPECT_DOUBLE_EQ(levels[0].Market(1), 0.247);  // market orders: peak at n = 1...
+    EXPECT_DOUBLE_EQ(levels[0].Market(20), 0.072); // ...then a floor
+    EXPECT_DOUBLE_EQ(levels[1].Market(1), 0.0);    // only at level 1
 }
 
 // ---------------------------------------------------------------- determinism
@@ -160,11 +194,11 @@ TEST(QueueReactiveFlow, DifferentSeedDifferentEvents){
 // ---------------------------------------------------------------- statistics
 
 // Without any other participant, each queue is an ergodic birth-death process: the share of time it spends at size n
-// converges to pi(n). Tolerances: over 1e5 simulated seconds (about 8.6e5 events), 8 seeds of the qr_hist tool gave,
-// for the best queues, a mean within 0.08 AES of pi's (standard deviation across seeds ~0.035) and a total variation
-// distance of 0.004 to 0.012. The bounds below (0.2 AES, 0.03) leave a margin of ~5 standard deviations / 2.5x the
-// worst observed distance, while a wrong pi or a biased simulation (e.g. stale rates after a change of state) would
-// move the distribution by much more than that.
+// converges to pi(n). Tolerances: over 4e5 simulated seconds (about 2.5e6 events), 8 seeds of the qr_hist tool gave,
+// for the best queues (mean of pi = 5.29 AES), a mean within 0.18 AES of pi's (standard deviation across seeds ~0.07)
+// and a total variation distance of 0.004 to 0.014. The bounds below (0.3 AES, 0.03) leave a margin of ~4 standard
+// deviations / 2x the worst observed distance. A biased simulation is caught: with lambdaL(0) at Q+-1 wrongly raised
+// from 0.27 to 0.62 (its value at n = 1), the total variation distance to pi is far above 0.03.
 TEST(QueueReactiveFlow, BestQueuesFollowTheStationaryDistribution){
     Simulator simulator;
     Exchange exchange{simulator};
@@ -175,12 +209,12 @@ TEST(QueueReactiveFlow, BestQueuesFollowTheStationaryDistribution){
     flow.Start();
     simulator.RunUntil(100 * kSecond);   // the book is drawn from pi already; the warm-up is only a safety margin
     flow.ResetOccupancy();
-    simulator.RunUntil(100 * kSecond + 100'000 * kSecond);
+    simulator.RunUntil(100 * kSecond + 400'000 * kSecond);
 
     const std::vector<double>& pi = flow.Stationary(1);
     for(const Side side : {Side::Buy, Side::Sell}){
         const std::vector<double> empirical = Normalise(flow.OccupancyTime(side, 1));
-        EXPECT_NEAR(Mean(empirical), Mean(pi), 0.2) << (side == Side::Buy ? "Q-1" : "Q1");
+        EXPECT_NEAR(Mean(empirical), Mean(pi), 0.3) << (side == Side::Buy ? "Q-1" : "Q1");
         EXPECT_LT(TotalVariation(empirical, pi), 0.03) << (side == Side::Buy ? "Q-1" : "Q1");
     }
 }

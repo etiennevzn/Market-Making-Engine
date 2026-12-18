@@ -28,6 +28,8 @@ struct Options{
     Price jumpSize = 1;
     std::string strategy = "naive";
     std::string market = "noise";                      // background order flow: noise (NoiseTraders) or qr (queue-reactive)
+    double theta = 0.7;                                // qr only: probability that the reference price moves when a best queue empties
+    double thetaReinit = 0.85;                         // qr only: probability that the book is redrawn after a move (paper: 0.7 / 0.85)
     double gamma = 0.01;
     double sigma = 1.0;
     double k = 1.5;     
@@ -39,7 +41,8 @@ struct Options{
 
 void PrintUsage(){
     std::cerr << "Usage: mm_run [--seed N] [--seeds K] [--duration S] [--offset T] [--jump N] [--informed P]\n"
-              << "              [--market M] [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
+              << "              [--market M] [--theta T] [--theta-reinit R]\n"
+              << "              [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
               << "              [--reprice P] [--reaction S] [--lifetime S]\n"
               << "              [--quote-interval MS] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
@@ -48,8 +51,11 @@ void PrintUsage(){
               << "  --offset T     quote offset in ticks, naive strategy only (default 0)\n"
               << "  --jump N       size of a reference price jump, in ticks (default 1)\n"
               << "  --informed P   probability that a jump is anticipated, in [0, 1] (default 0)\n"
-              << "  --market M     background flow: noise (default) or qr (queue-reactive Model I, fixed reference price;\n"
+              << "  --market M     background flow: noise (default) or qr (queue-reactive model;\n"
               << "                 --jump, --informed, --reprice, --reaction and --lifetime only apply to noise)\n"
+              << "  --theta T      qr: probability that the reference price moves when a best queue empties (default 0.7;\n"
+              << "                 0 with --theta-reinit 0 = Model I, fixed price)\n"
+              << "  --theta-reinit R  qr: probability that the book is redrawn after a move (default 0.85)\n"
               << "  --strategy S   naive or as (Avellaneda-Stoikov), default naive\n"
               << "  --gamma G      risk aversion for 'as' (default 0.01)\n"
               << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size)\n"
@@ -85,6 +91,8 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--jump") options.jumpSize = std::stoi(value);
             else if(name == "--strategy") options.strategy = value;
             else if(name == "--market") options.market = value;
+            else if(name == "--theta") options.theta = std::stod(value);
+            else if(name == "--theta-reinit") options.thetaReinit = std::stod(value);
             else if(name == "--gamma") options.gamma = std::stod(value);
             else if(name == "--sigma") options.sigma = std::stod(value);
             else if(name == "--k") options.k = std::stod(value);
@@ -101,6 +109,8 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.jumpSize < 1) throw std::invalid_argument("--jump must be at least 1");
         if(options.strategy != "naive" && options.strategy != "as") throw std::invalid_argument("--strategy must be naive or as");
         if(options.market != "noise" && options.market != "qr") throw std::invalid_argument("--market must be noise or qr");
+        if(options.theta < 0.0 || options.theta > 1.0 || options.thetaReinit < 0.0 || options.thetaReinit > 1.0)
+            throw std::invalid_argument("--theta and --theta-reinit must be between 0 and 1");
         if(options.gamma <= 0 || options.sigma <= 0 || options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
         if(options.reprice < 0.0 || options.reprice > 1.0) throw std::invalid_argument("--reprice must be between 0 and 1");
         if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
@@ -123,17 +133,19 @@ struct RunResult{
 };
 
 // market == "qr": the queue-reactive flow replaces the noise traders (same seed); otherwise the noise traders run.
-RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const std::string& market){
+RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const Options& options){
     const double warmupSeconds = 10.0;
 
     Simulator simulator;
     Exchange exchange{simulator};
     std::optional<NoiseTraders> noise;
     std::optional<QueueReactiveTraders> queueReactive;
-    if(market == "qr"){
+    if(options.market == "qr"){
         QueueReactiveConfig qrConfig;
         qrConfig.seed = noiseConfig.seed;
         qrConfig.bestBidPrice = noiseConfig.initialFair;
+        qrConfig.theta = options.theta;
+        qrConfig.thetaReinit = options.thetaReinit;
         queueReactive.emplace(simulator, exchange, qrConfig);
     }else{
         noise.emplace(simulator, exchange, noiseConfig);
@@ -262,7 +274,7 @@ int main(int argc, char* argv[]){
             mmConfig.avellaneda.k = options.k;
         }
 
-        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration, options.market);
+        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration, options);
 
         pnl.push_back(result.portfolio.totalPnl);
         markout1s.push_back(result.portfolio.markout1s);
@@ -280,7 +292,8 @@ int main(int argc, char* argv[]){
     if(options.seeds > 1){
         std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy;
         if(options.market == "qr"){   // the noise-flow parameters do not apply
-            std::cout << ", queue-reactive market, offset " << options.offset;
+            std::cout << ", queue-reactive market (theta " << options.theta << ", theta reinit " << options.thetaReinit
+                      << "), offset " << options.offset;
         }else{
             std::cout << ", informed probability " << options.informed
                       << ", jump " << options.jumpSize << ", offset " << options.offset

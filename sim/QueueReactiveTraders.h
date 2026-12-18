@@ -53,11 +53,22 @@ std::array<QueueIntensityParams, 3> DefaultQueueIntensities();
 
 struct QueueReactiveConfig{
     std::uint64_t seed = 42;
-    Price bestBidPrice = 10'000;     // price of Q-1, in ticks; Qi is at bestBidPrice + i, Q-i at bestBidPrice - (i - 1)
+    Price bestBidPrice = 10'000;     // initial price of Q-1, in ticks; Qi is at bestBidPrice + i, Q-i at bestBidPrice - (i - 1)
     Quantity aesVolume = 10;         // volume of one AES unit, i.e. of every order sent by this flow
     ParticipantId participantId = Constants::NoParticipant;   // must differ from the market maker's id
     int nMax = 500;                  // truncation of the state space (insertions stop at nMax)
     std::array<QueueIntensityParams, 3> levels = DefaultQueueIntensities();   // index 0 = level 1
+
+    // Model III (section 3.1 of the paper). With both at 0 the reference price never moves: Model I.
+    double theta = 0.0;              // probability that the reference price moves when a best queue becomes empty
+    double thetaReinit = 0.0;        // probability, when it moves, that the whole book is redrawn from pi (exogenous news)
+};
+
+struct QrPriceCounters{
+    std::uint64_t moves{};           // reference price moves (up + down)
+    std::uint64_t up{};
+    std::uint64_t down{};
+    std::uint64_t reinits{};         // moves followed by a full redraw of the book
 };
 
 // Stationary distribution of one queue: pi(n+1) = pi(n) * rho(n), rho(n) = lambdaL(n) / (lambdaC(n+1) + lambdaM(n+1)),
@@ -86,6 +97,18 @@ struct QrEvent{
 // Link with the real book: a queue's size n is the number of this flow's resting orders at its price. Orders of other
 // participants (the market maker) at the same price are not counted in n and are never cancelled by this flow, but they
 // do sit in the same FIFO queue, so a market order may fill them instead of a noise order.
+//
+// Reference price (Model III, section 3.1 of the paper). When a best queue becomes empty (its last order cancelled or
+// consumed by a market order, by this flow or by someone else), the mid-price moves: with probability theta the reference
+// price follows it by one tick, towards the emptied side (Q1 empty -> up, Q-1 empty -> down). The window of 6 queues then
+// slides by one tick and the queues take the size of their neighbour: going up, the new Q-1 is the old (empty) Q1, the new
+// Q1 the old Q2, ..., and the new Q3 is drawn from its stationary distribution. The real orders do not move, only their
+// label: the orders of the queue that leaves the window (old Q-3 going up) are cancelled, so that the flow keeps no
+// untracked order. With probability thetaReinit (given a move) the whole book is instead redrawn from pi around the new
+// price, as if traders had reacted at once to external information.
+// The paper's third trigger, "a limit order inserted inside the spread while a best queue is empty", has no equivalent
+// in Model I (an insertion at an empty Q1 is an ask that refills it), so it is not modelled: when the price does not
+// move (probability 1 - theta) the spread stays 2 ticks wide until the empty queue refills.
 class QueueReactiveTraders{
 public:
     static constexpr int kLevels = 3;
@@ -96,12 +119,13 @@ public:
 
     void Start();   // draws the initial book from the stationary distributions and schedules the first event
 
-    double ReferencePrice() const {return static_cast<double>(config_.bestBidPrice) + 0.5;}
+    double ReferencePrice() const {return static_cast<double>(bestBid_) + 0.5;}   // half a tick above Q-1
     Price LevelPrice(Side side, int level) const;
     int QueueSize(Side side, int level) const;
     const std::vector<OrderId>& QueueOrders(Side side, int level) const;
     const std::vector<double>& Stationary(int level) const {return stationary_[level - 1];}
     std::uint64_t EventCount() const {return eventCount_;}
+    const QrPriceCounters& PriceCounters() const {return priceCounters_;}
 
     // Time (in seconds) spent by the queue at each size n since Start() or the last ResetOccupancy(), index = n.
     std::vector<double> OccupancyTime(Side side, int level) const;
@@ -109,9 +133,12 @@ public:
 
     void SetEventListener(std::function<void(const QrEvent&)> listener) {eventListener_ = std::move(listener);}
 
-    // Hook for the reference-price dynamics of Models II/III (not implemented yet): called when a best queue
-    // (Q-1 or Q1) becomes empty, after the event that emptied it has been fully processed.
+    // Called when a best queue (Q-1 or Q1) becomes empty, after the event that emptied it has been fully processed
+    // and before the reference price possibly moves.
     void SetBestQueueDepletedHook(std::function<void(Side)> hook) {depletedHook_ = std::move(hook);}
+
+    // Called after each move of the reference price: direction +1 (up) or -1 (down), and whether the book was redrawn.
+    void SetPriceMoveListener(std::function<void(int direction, bool reinit)> listener) {priceListener_ = std::move(listener);}
 
 private:
     static constexpr int kQueues = 2 * kLevels;   // 0..2 = bid levels 1..3, 3..5 = ask levels 1..3
@@ -126,6 +153,15 @@ private:
 
     static int Index(Side side, int level) {return (side == Side::Buy ? 0 : kLevels) + level - 1;}
     const QueueIntensityParams& Params(const Queue& queue) const {return config_.levels[queue.level - 1];}
+
+    // Queue indices sorted by price, lowest first: Q-3, Q-2, Q-1, Q1, Q2, Q3.
+    static constexpr std::array<int, kQueues> kByPrice{2, 1, 0, 3, 4, 5};
+
+    int DrawSize(int level, Rng& rng) const;   // a queue size drawn from pi of that level
+    void Fill(Queue& queue, Rng& rng);         // posts a size drawn from pi into an empty queue
+    void SetPrices();                          // queue prices from bestBid_
+    void OnBestQueueDepleted(Side side);       // Model III: maybe move the reference price
+    void MoveReferencePrice(int direction, bool reinit);
 
     double LimitRate(const Queue& queue) const;
     void Reschedule();
@@ -145,10 +181,16 @@ private:
     Exchange& exchange_;
     QueueReactiveConfig config_;
 
-    // One generator per purpose (see NoiseTraders): the initial book, the event times/choices, the cancelled order.
+    // One generator per purpose (see NoiseTraders): the initial book, the event times/choices, the cancelled order,
+    // the Model III decisions (move? redraw?) and the queue sizes drawn after a move.
     Rng initRng_;
     Rng eventRng_;
     Rng cancelRng_;
+    Rng priceRng_;
+    Rng redrawRng_;
+
+    Price bestBid_;   // current price of Q-1
+    QrPriceCounters priceCounters_;
 
     std::array<std::vector<double>, kLevels> stationary_;
     std::array<Queue, kQueues> queues_;
@@ -165,4 +207,5 @@ private:
 
     std::function<void(const QrEvent&)> eventListener_;
     std::function<void(Side)> depletedHook_;
+    std::function<void(int, bool)> priceListener_;
 };

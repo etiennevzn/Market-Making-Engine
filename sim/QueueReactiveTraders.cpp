@@ -92,10 +92,15 @@ QueueReactiveTraders::QueueReactiveTraders(Simulator& simulator, Exchange& excha
     config_(config),
     initRng_(config.seed ^ 0x51ED270B27A43E1DULL),
     eventRng_(config.seed ^ 0x2545F4914F6CDD1DULL),
-    cancelRng_(config.seed ^ 0x94D049BB133111EBULL)
+    cancelRng_(config.seed ^ 0x94D049BB133111EBULL),
+    priceRng_(config.seed ^ 0xBF58476D1CE4E5B9ULL),
+    redrawRng_(config.seed ^ 0x9FB21C651E98DF25ULL),
+    bestBid_(config.bestBidPrice)
 {
     if(config_.aesVolume == 0) throw std::invalid_argument("QueueReactiveConfig: aesVolume must be positive");
     if(config_.nMax < 1) throw std::invalid_argument("QueueReactiveConfig: nMax must be at least 1");
+    if(config_.theta < 0.0 || config_.theta > 1.0) throw std::invalid_argument("QueueReactiveConfig: theta must be in [0, 1]");
+    if(config_.thetaReinit < 0.0 || config_.thetaReinit > 1.0) throw std::invalid_argument("QueueReactiveConfig: thetaReinit must be in [0, 1]");
 
     for(int level = 1; level <= kLevels; ++level){
         stationary_[level - 1] = StationaryDistribution(config_.levels[level - 1], config_.nMax);
@@ -103,13 +108,12 @@ QueueReactiveTraders::QueueReactiveTraders(Simulator& simulator, Exchange& excha
         Queue& bid = queues_[Index(Side::Buy, level)];
         bid.side = Side::Buy;
         bid.level = level;
-        bid.price = config_.bestBidPrice - (level - 1);
 
         Queue& ask = queues_[Index(Side::Sell, level)];
         ask.side = Side::Sell;
         ask.level = level;
-        ask.price = config_.bestBidPrice + level;
     }
+    SetPrices();
 
     // Our orders can also disappear because someone else traded with them (the market maker crossing the spread,
     // or a market order that first filled the market maker and then one of ours): the sizes must follow.
@@ -128,24 +132,34 @@ const std::vector<OrderId>& QueueReactiveTraders::QueueOrders(Side side, int lev
     return queues_[Index(side, level)].orders;
 }
 
+void QueueReactiveTraders::SetPrices(){
+    for(int level = 1; level <= kLevels; ++level){
+        queues_[Index(Side::Buy, level)].price = bestBid_ - (level - 1);
+        queues_[Index(Side::Sell, level)].price = bestBid_ + level;
+    }
+}
+
+// Inverse of the cumulative distribution of pi.
+int QueueReactiveTraders::DrawSize(int level, Rng& rng) const{
+    const std::vector<double>& pi = stationary_[level - 1];
+    const double u = rng.Uniform();
+
+    double cumulative = 0.0;
+    for(std::size_t n = 0; n < pi.size(); ++n){
+        cumulative += pi[n];
+        if(u < cumulative) return static_cast<int>(n);
+    }
+    return static_cast<int>(pi.size()) - 1;
+}
+
+void QueueReactiveTraders::Fill(Queue& queue, Rng& rng){
+    const int size = DrawSize(queue.level, rng);
+    for(int k = 0; k < size; ++k) InsertOrder(queue);
+}
+
 void QueueReactiveTraders::Start(){
     // Initial book: each queue drawn independently from its stationary distribution (queues are independent in Model I).
-    for(Queue& queue : queues_){
-        const std::vector<double>& pi = stationary_[queue.level - 1];
-        const double u = initRng_.Uniform();
-
-        int size = static_cast<int>(pi.size()) - 1;
-        double cumulative = 0.0;
-        for(std::size_t n = 0; n < pi.size(); ++n){
-            cumulative += pi[n];
-            if(u < cumulative){
-                size = static_cast<int>(n);
-                break;
-            }
-        }
-
-        for(int k = 0; k < size; ++k) InsertOrder(queue);
-    }
+    for(Queue& queue : queues_) Fill(queue, initRng_);
 
     lastChange_ = simulator_.Now();
     Reschedule();
@@ -324,10 +338,85 @@ void QueueReactiveTraders::ResetOccupancy(){
     lastChange_ = simulator_.Now();
 }
 
+// Called once the event (ours or someone else's trade) that emptied a best queue is fully processed, before Reschedule().
 void QueueReactiveTraders::FlushDepletions(){
     for(int s = 0; s < 2; ++s){
         if(!depleted_[s]) continue;
         depleted_[s] = false;
-        if(depletedHook_) depletedHook_(s == 0 ? Side::Buy : Side::Sell);
+
+        const Side side = s == 0 ? Side::Buy : Side::Sell;
+        if(depletedHook_) depletedHook_(side);
+
+        const std::uint64_t movesBefore = priceCounters_.moves;
+        OnBestQueueDepleted(side);
+        if(priceCounters_.moves != movesBefore){
+            depleted_ = {};   // the queues were relabelled: a pending flag on the other side no longer means anything
+            return;
+        }
     }
+}
+
+// The mid-price has just moved away from the emptied side; the reference price follows it with probability theta.
+void QueueReactiveTraders::OnBestQueueDepleted(Side side){
+    if(config_.theta <= 0.0) return;   // Model I: no draw at all
+    if(QueueSize(side, 1) != 0) return;
+    if(!priceRng_.Bernoulli(config_.theta)) return;
+
+    const bool reinit = config_.thetaReinit > 0.0 && priceRng_.Bernoulli(config_.thetaReinit);
+    MoveReferencePrice(side == Side::Sell ? +1 : -1, reinit);
+}
+
+// Slides the window of queues by one tick. Our orders keep their price; only the label of their queue changes.
+void QueueReactiveTraders::MoveReferencePrice(int direction, bool reinit){
+    AccumulateOccupancy();   // time spent before the move is charged to the old sizes
+    const bool wasInEvent = inEvent_;
+    inEvent_ = true;         // trades during the move (orders posted against the market maker) must not reschedule
+
+    // Order lists by price, lowest first, then slide them: going up, every list moves one step towards the lowest
+    // price (the old Q1 becomes Q-1, ...) and the lowest one leaves the window; going down, the opposite.
+    std::array<std::vector<OrderId>, kQueues> lists;
+    for(int k = 0; k < kQueues; ++k) lists[k] = std::move(queues_[kByPrice[k]].orders);
+
+    std::vector<OrderId> leaving;
+    if(direction > 0){
+        leaving = std::move(lists[0]);
+        for(int k = 0; k + 1 < kQueues; ++k) lists[k] = std::move(lists[k + 1]);
+        lists[kQueues - 1].clear();
+    }else{
+        leaving = std::move(lists[kQueues - 1]);
+        for(int k = kQueues - 1; k > 0; --k) lists[k] = std::move(lists[k - 1]);
+        lists[0].clear();
+    }
+
+    bestBid_ += direction;
+    SetPrices();
+    queueOf_.clear();
+    for(int k = 0; k < kQueues; ++k){
+        queues_[kByPrice[k]].orders = std::move(lists[k]);
+        for(const OrderId id : queues_[kByPrice[k]].orders) queueOf_[id] = kByPrice[k];
+    }
+
+    // The queue that left the window is no longer tracked: its orders are cancelled.
+    for(const OrderId id : leaving) exchange_.Cancel(id);
+
+    if(reinit){
+        // Exogenous information: everybody reposts around the new price, the book is redrawn from pi.
+        for(Queue& queue : queues_){
+            for(const OrderId id : queue.orders){
+                exchange_.Cancel(id);
+                queueOf_.erase(id);
+            }
+            queue.orders.clear();
+        }
+        for(Queue& queue : queues_) Fill(queue, redrawRng_);
+        ++priceCounters_.reinits;
+    }else{
+        // Only the queue entering the window (Q3 going up, Q-3 going down) is new: drawn from pi.
+        Fill(queues_[kByPrice[direction > 0 ? kQueues - 1 : 0]], redrawRng_);
+    }
+
+    inEvent_ = wasInEvent;
+    ++priceCounters_.moves;
+    if(direction > 0) ++priceCounters_.up; else ++priceCounters_.down;
+    if(priceListener_) priceListener_(direction, reinit);
 }

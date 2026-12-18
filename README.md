@@ -148,6 +148,8 @@ The main limitation of the current setup is the order flow. Arrivals and cancell
 
 **I'm currently working on implementing the queue-reactive model** (Huang, Lehalle & Rosenbaum, *Simulating and analyzing order book data: the queue-reactive model*, 2015, in [`research_papers/`](research_papers/)). In this model, the intensities of limit orders, cancellations and market orders at each level are functions of the current queue sizes, which gives a much more realistic order flow: queues that deplete and refill the way they do on real books, and a fill probability for the market maker's quotes that actually depends on the state of the book.
 
+Roadmap for the queue-reactive flow: Model I (fixed reference price) and **Model III** (moving reference price, parameters θ and θ_reinit, built on Model I as in the paper; `mm_run --market qr` uses the paper's calibration θ = 0.7, θ_reinit = 0.85) are done, with Fig. 3 and Fig. 10 of the paper reproduced in [`figures/`](figures/); next, back to the **market maker** (naive vs. Avellaneda-Stoikov on a market whose price now moves with the flow), and later possibly **Model IIb** (intensities at the best limits depending on the opposite queue, i.e. the bid/ask imbalance).
+
 Other things on the list:
 
 - Estimate by Monte Carlo the probability that a limit order placed at the best bid is executed before the mid-price moves, as a function of the initial bid/ask queue sizes (see §2.5 and Fig. 9 of Huang, Lehalle & Rosenbaum, 2014), and compare it with the one obtained under a Poisson model.

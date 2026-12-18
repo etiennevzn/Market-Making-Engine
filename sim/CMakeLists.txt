@@ -8,6 +8,9 @@ target_link_libraries(mm_run PRIVATE sim)
 add_executable(qr_hist qr_hist.cpp)   # queue-reactive flow: empirical queue sizes vs stationary distribution
 target_link_libraries(qr_hist PRIVATE sim)
 
+add_executable(qr_price qr_price.cpp)   # queue-reactive Model III: volatility and mean reversion vs (theta, thetaReinit)
+target_link_libraries(qr_price PRIVATE sim)
+
 if(BUILD_TESTING)
     if(NOT TARGET gtest)
         include(FetchContent)
@@ -19,7 +22,7 @@ if(BUILD_TESTING)
         FetchContent_MakeAvailable(googletest)
     endif()
 
-    add_executable(sim_tests tests/sim_tests.cpp tests/portfolio_tests.cpp tests/informed_tests.cpp tests/as_tests.cpp tests/reprice_tests.cpp tests/qr_tests.cpp)
+    add_executable(sim_tests tests/sim_tests.cpp tests/portfolio_tests.cpp tests/informed_tests.cpp tests/as_tests.cpp tests/reprice_tests.cpp tests/qr_tests.cpp tests/qr_price_tests.cpp)
     target_link_libraries(sim_tests PRIVATE sim gtest gtest_main)
 
     include(GoogleTest)

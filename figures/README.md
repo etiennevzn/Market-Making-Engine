@@ -21,3 +21,19 @@ checks the simulator against the theory. The paper's third curve (Poisson model)
 
 The CSV (`level,n,pi,sim_bid,sim_ask,sim`) uses `,` as separator and `.` for decimals. With a French Excel, open it
 through Data > From Text/CSV and choose these settings, otherwise the numbers are not recognised.
+
+## Fig. 10 of the same paper (Model III: moving reference price)
+
+```
+cmake --build build-release          # builds sim/qr_price
+python figures/plot_fig10.py         # ~1.5 min: writes figures/output/fig10.csv, fig10_calibration.csv and fig10.png
+```
+
+Options: `--grid 0,0.25,0.5,0.75,1`, `--hours H` (simulated hours per point, default 50), `--seed N`, `--csv FILE`.
+
+Two heat maps over (θ, θ_reinit), where the paper shows 3-D surfaces: the 10-minute volatility of the mid (std of its
+10-minute changes, in ticks) and the mean reversion ratio η = N_c / (2 N_a) of the reference price (continuations over
+twice the alternations). The red diamond is the paper's calibration for France Telecom (θ = 0.7, θ_reinit = 0.85).
+Checks against the paper: η ≈ 0.08 for a price driven by the book alone (θ = 1, θ_reinit = 0), and η ≈ 0.39 at the
+calibrated point. The paper's volatilities are in basis points of the France Telecom price; ours are in ticks
+(bps = ticks × tick size / price × 10 000).

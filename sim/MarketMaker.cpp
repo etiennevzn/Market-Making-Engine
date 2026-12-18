@@ -23,6 +23,7 @@ void NaiveMarketMaker::Refresh(){
 
     if(bestBid && bestAsk){ // without both sides there is no reference price: we stand aside
         const double mid = 0.5 * (static_cast<double>(*bestBid) + static_cast<double>(*bestAsk));
+        portfolio_.SetQuoteMid(mid);   // fills of these quotes are valued against this mid (PnL decomposition)
 
         Price bidPrice = 0;      
         Price askPrice = 0;

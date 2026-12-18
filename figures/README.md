@@ -58,7 +58,31 @@ market parameters of Avellaneda-Stoikov.
 Beyond the best queues, a quote is filled only when the price reaches it before it is moved: the curve is not an
 exponential, and its far end depends on how often the quotes are reviewed.
 
-CSV format: `kind,x,value,count,exposure_s`, where `kind` is one of:
+CSV format of the calibration: `kind,x,value,count,exposure_s`, where `kind` is one of:
 - `sigma`: x = horizon in s, value = σ, count = number of price changes used;
 - `fill`: x = δ, value = λ, count = number of fills, exposure_s = time spent quoted at that δ;
 - `fit_k`, `fit_a`, `fit_r2`: x = number of distances used in the fit.
+
+## Market maker benchmark: naive vs. Avellaneda-Stoikov
+
+```
+cmake --build build-release          # builds sim/mm_bench
+python figures/plot_bench.py         # ~1 min: writes figures/output/bench.csv and bench.png
+```
+
+Options: `--seeds N` (default 30), `--hours H` (default 8), `--csv FILE` (draws an existing mm_bench CSV).
+
+Not a figure of the paper: it shows the default protocol of `mm_bench` (queue-reactive market, naive offsets 0–2,
+Avellaneda-Stoikov γ from 0.01 to 3, the same seeds for every configuration).
+- Left, return against risk: the mean PnL per hour, with its standard error, against the standard deviation of the
+  hourly PnL. One point per configuration. The Avellaneda-Stoikov points are joined in the order of γ.
+- Middle, where the PnL comes from: the spread earned on the fills (against the mid the quotes were priced from) and
+  the gain or loss on the inventory. They add up to the total PnL (diamond).
+- Right, the markouts at 0.1 s to 60 s, for the naive market maker and the best Avellaneda-Stoikov configuration.
+  The legend gives the value at the fill (the spread part per unit).
+
+Configurations that never trade (naive offset 2) are left out of the plots and named in the description.
+
+The CSV has one row per (configuration, seed). Its columns are the configuration, the seed and the measures of
+`PortfolioSummary`: `total_pnl`, `spread_pnl`, `inventory_pnl`, `hourly_pnl_std`, `time_at_limit`, the markouts,
+`price_moves_per_hour`, etc.

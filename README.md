@@ -16,12 +16,19 @@ market_making_engine/
 │   ├── Exchange.h          Venue wrapping the order book, broadcasts every trade to listeners
 │   ├── Rng.h               Seeded RNG with hand-written transforms (same results on GCC and MSVC)
 │   ├── NoiseTraders.*      Synthetic order flow: limit, marketable, informed orders, requoting
+│   ├── QueueReactiveTraders.*  Queue-reactive order flow (Huang, Lehalle & Rosenbaum), Models I and III
 │   ├── MarketMaker.*       The quoting strategies (naive and Avellaneda-Stoikov)
 │   ├── AvellanedaStoikov.h Reservation price and optimal spread
-│   ├── Portfolio.*         Position, average-cost PnL, markouts, drawdown
+│   ├── Portfolio.*         Position, average-cost PnL and its decomposition, markouts, drawdown, risk measures
 │   ├── StatsCollector.*    Market-level statistics (spread, depth, volume)
+│   ├── Scenario.*          One run of the market maker against a flow (shared by the runners and the tests)
+│   ├── BenchStats.*        Mean, standard error and paired differences over seeds
+│   ├── QrCalibration.*     Measures sigma and k of Avellaneda-Stoikov on the queue-reactive market
 │   ├── mm_run.cpp          Command-line runner
+│   ├── mm_bench.cpp        Benchmark: several configurations on the same seeds
+│   ├── qr_hist.cpp, qr_price.cpp, qr_calib.cpp   Tools for the queue-reactive flow
 │   └── tests/              GoogleTest suites
+├── figures/                Plotting scripts (paper figures, calibration, benchmark)
 └── research_papers/        The papers the models are based on
 ```
 
@@ -70,8 +77,11 @@ with `s` the mid, `q` the position, `γ` the risk aversion, `σ` the volatility 
 - max drawdown of the PnL curve
 - **markouts** at 1 s and 5 s: how far the mid moved in our favour (or against us) after each fill. This is the most direct way to see adverse selection.
 - a self-trade counter, which should always read 0
+- the **decomposition of the PnL**. The *spread* part is what the fills earned against the mid the quotes were priced from (Σ q·(mid − price), signed by side). The *inventory* part is what holding the position earned or lost while that mid moved (Σ position·Δmid). The two add up to the total PnL exactly.
+- risk measures: the standard deviation of the PnL over consecutive 1-hour windows, and the share of the time spent at the inventory limit
+- markouts at 0.1 s, 1 s, 10 s and 60 s (the adverse selection profile)
 
-When running several seeds, `mm_run` aggregates the results and prints the mean and standard error of each metric, so you can tell a real effect from noise.
+When running several seeds, `mm_run` aggregates the results and prints the mean and standard error of each metric, so you can tell a real effect from noise. On the queue-reactive market it also prints the decomposition, the risk measures and the number of price moves per hour.
 
 ## Build
 
@@ -115,8 +125,10 @@ Each run includes a 10 s warm-up during which the noise flow fills the book befo
 | `--strategy S` | `naive` or `as` | naive |
 | `--offset T` | Quote offset in ticks (naive only) | 0 |
 | `--gamma G` | Risk aversion (AS) | 0.01 |
-| `--sigma S` | Volatility in ticks/√s (AS) | 1 |
-| `--k K` | Fill intensity decay (AS) | 1.5 |
+| `--market M` | Background flow: `noise` or `qr` (queue-reactive) | noise |
+| `--theta T`, `--theta-reinit R` | Model III parameters (qr only) | 0.7, 0.85 |
+| `--sigma S` | Volatility in ticks/√s (AS) | 1; on qr 0.164, measured by `qr_calib` |
+| `--k K` | Fill intensity decay (AS) | 1.5; on qr 2.81, measured by `qr_calib` |
 | `--jump N` | Size of a reference price jump, in ticks | 1 |
 | `--informed P` | Probability that a jump is anticipated | 0 |
 | `--reprice P` | Probability that a resting noise order is requoted after a jump | 0 |
@@ -126,6 +138,27 @@ Each run includes a 10 s warm-up during which the noise flow fills the book befo
 | `--csv FILE` | Write PnL samples (single seed only) | |
 
 On Windows with Visual Studio, executables end up in a configuration subfolder (`build/sim/Release/mm_run.exe`).
+
+## Benchmarking strategies
+
+`mm_bench` runs several market maker configurations on the **same seeds** and compares them:
+
+```bash
+./build/sim/mm_bench                       # default protocol, ~1 min on 8 threads
+./build/sim/mm_bench --as-gammas 0.1,0.3 --naive-offsets 0 --seeds 60 --csv bench.csv
+```
+
+The default protocol uses the queue-reactive market (Model III, θ = 0.7, θ_reinit = 0.85) and runs 30 seeds of 8 simulated hours each, after a 10 min warm-up. It compares the naive strategy with offsets 0, 1 and 2 against Avellaneda-Stoikov with γ = 0.01 to 3, using σ and k from `qr_calib`.
+
+For each configuration it prints the mean ± standard error over the seeds of:
+- the PnL per hour and per unit traded, and its spread and inventory parts;
+- the standard deviation of the hourly PnL and the max drawdown;
+- the average |position| and the time spent at the limit;
+- the 1 s markout and the price moves per hour.
+
+It also gives the seed-by-seed difference of PnL/h with a baseline (`--baseline`, by default the first configuration). The runs are spread over threads (`--jobs`), and the results do not depend on the number of threads. `--csv` writes one row per (configuration, seed). The figure is drawn by [`figures/plot_bench.py`](figures/).
+
+Pairing the seeds helps less than one could hope. The market maker changes the flow (see the roadmap), so two configurations see different markets after a while: on the default protocol, their per-seed PnLs have a correlation of 0.45 at most.
 
 ## Tests
 
@@ -141,6 +174,8 @@ There are two test suites. The order book has its own (file-based scenarios plus
 - the market maker: quoting around the mid, inventory limit, no self-trades, PnL consistent with position and cash, reproducibility
 - Avellaneda-Stoikov: inventory skew direction and linearity, symmetry, spread limit when γ → 0
 - informed flow and requoting: disabled by default, do not alter the price path, behave as configured
+- the queue-reactive flow: stationary distributions, queue sizes against theory, Model III price moves and mean reversion
+- the calibration and the benchmark: fill rules of the virtual probes, PnL decomposition (hand-checked and on real runs), time at the limit, paired statistics, unchanged results on the noise market
 
 ## Improvements
 
@@ -151,7 +186,11 @@ The main limitation of the current setup is the order flow. Arrivals and cancell
 Roadmap for the queue-reactive flow: Model I (fixed reference price) and **Model III** (moving reference price, parameters θ and θ_reinit, built on Model I as in the paper; `mm_run --market qr` uses the paper's calibration θ = 0.7, θ_reinit = 0.85) are done, with Fig. 3 and Fig. 10 of the paper reproduced in [`figures/`](figures/). Next, back to the **market maker**, on a market whose price now moves with the flow:
 
 1. ~~**Calibrate Avellaneda-Stoikov on this market**~~ *(done: `sim/qr_calib`, figure in [`figures/`](figures/))*: at the paper's calibration `σ` ≈ 0.16–0.19 tick/√s depending on the horizon (instead of the hand-picked 1), and `k` ≈ 2.8 /tick, but the fill intensity is far from the exponential that Avellaneda-Stoikov assumes. Beyond the best queues a quote is only filled when the price runs over it.
-2. **A benchmark protocol** in `mm_run`: runs of several simulated hours (600 s is only ~20 price moves), 30+ seeds, PnL per unit traded, PnL dispersion across seeds, markouts and inventory, with sweeps over the strategy parameters (naive offset, AS `γ`).
+2. ~~**A benchmark protocol**~~ *(done: `sim/mm_bench`, see [Benchmarking strategies](#benchmarking-strategies) and the figure in [`figures/`](figures/))*. First results:
+   - Every configuration earns about 1 500 ticks × units an hour on the spread and loses most of it on its inventory.
+   - Avellaneda-Stoikov with γ = 0.1 makes 423 ± 23 an hour against 282 ± 69 for the naive market maker, with a hourly PnL std of 430 against 1 050.
+   - With γ ≤ 0.03 the inventory term is too weak and AS does worse than the naive market maker.
+   - Quotes one tick behind the best price are almost never filled.
 3. **Measure the effect of a modelling choice**: the flow does not see the market maker's orders, so the reference price can move while the market maker still quotes at the old price and gets filled just before the move. Find out how much of its losses come from this, and how the quote refresh interval changes it. The calibration already shows two things here. First, about a quarter of the fills at the best limit happen when the price crosses the quote. Second, a real order changes the flow: when a market order fills it instead of a noise order, that noise order keeps part of its volume, still counts as one unit, and its queue no longer empties. Five 1-lot orders per side were enough to bring the price moves from 134 to 93 an hour.
 4. **Compare naive and Avellaneda-Stoikov**, then possibly a strategy that uses the state of the queues.
 

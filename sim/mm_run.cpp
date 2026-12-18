@@ -3,20 +3,19 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <algorithm>
 
-#include "Exchange.h"
-#include "MarketMaker.h"
-#include "NoiseTraders.h"
-#include "Portfolio.h"
-#include "QueueReactiveTraders.h"
-#include "Simulator.h"
-#include "StatsCollector.h"
+#include "BenchStats.h"
+#include "Scenario.h"
+
+// Avellaneda-Stoikov market parameters measured by qr_calib on the queue-reactive market at the paper's calibration
+// (seed 42, 50 h): sigma at the 10-minute horizon, k fitted on the fill intensity of quotes reviewed every 100 ms.
+constexpr double kQrSigma = 0.164;
+constexpr double kQrK = 2.81;
 
 struct Options{
     std::uint64_t seed = 42;
@@ -31,8 +30,8 @@ struct Options{
     double theta = 0.7;                                // qr only: probability that the reference price moves when a best queue empties
     double thetaReinit = 0.85;                         // qr only: probability that the book is redrawn after a move (paper: 0.7 / 0.85)
     double gamma = 0.01;
-    double sigma = 1.0;
-    double k = 1.5;     
+    std::optional<double> sigma;                       // default: 1 on the noise market, kQrSigma on the queue-reactive one
+    std::optional<double> k;                           // default: 1.5 on the noise market, kQrK on the queue-reactive one
     double reprice = 0.0;                              // probability that a resting noise order is requoted after a jump
     double reaction = NoiseConfig{}.repriceDelaySec;   // mean reaction delay of the requoting, in seconds
     double lifetime = NoiseConfig{}.meanLifetimeSec;   // mean lifetime of a noise limit order, in seconds
@@ -58,8 +57,9 @@ void PrintUsage(){
               << "  --theta-reinit R  qr: probability that the book is redrawn after a move (default 0.85)\n"
               << "  --strategy S   naive or as (Avellaneda-Stoikov), default naive\n"
               << "  --gamma G      risk aversion for 'as' (default 0.01)\n"
-              << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size)\n"
-              << "  --k K          fill intensity decay for 'as' (default 1.5)\n"
+              << "  --sigma S      volatility in ticks/sqrt(s) for 'as' (default 1, use the jump size;\n"
+              << "                 qr: 0.164, measured by qr_calib)\n"
+              << "  --k K          fill intensity decay for 'as' (default 1.5; qr: 2.81, measured by qr_calib)\n"
               << "  --reprice P    probability that a resting noise order is requoted after a jump, in [0, 1] (default 0)\n"
               << "  --reaction S   mean reaction delay of the requoting, in seconds (default 0.1)\n"
               << "  --lifetime S   mean lifetime of a noise limit order, in seconds (default 5)\n"
@@ -111,7 +111,9 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.market != "noise" && options.market != "qr") throw std::invalid_argument("--market must be noise or qr");
         if(options.theta < 0.0 || options.theta > 1.0 || options.thetaReinit < 0.0 || options.thetaReinit > 1.0)
             throw std::invalid_argument("--theta and --theta-reinit must be between 0 and 1");
-        if(options.gamma <= 0 || options.sigma <= 0 || options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
+        if(!options.sigma) options.sigma = options.market == "qr" ? kQrSigma : 1.0;
+        if(!options.k) options.k = options.market == "qr" ? kQrK : 1.5;
+        if(options.gamma <= 0 || *options.sigma <= 0 || *options.k <= 0) throw std::invalid_argument("gamma, sigma and k must be strictly positive");
         if(options.reprice < 0.0 || options.reprice > 1.0) throw std::invalid_argument("--reprice must be between 0 and 1");
         if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
         if(options.lifetime <= 0.0) throw std::invalid_argument("--lifetime must be positive");
@@ -126,48 +128,31 @@ Options ParseArgs(int argc, char* argv[]){
     return options;
 }
 
-struct RunResult{
-    MarketSummary market;
-    PortfolioSummary portfolio;
-    std::vector<PnlSample> samples;
-};
-
 // market == "qr": the queue-reactive flow replaces the noise traders (same seed); otherwise the noise traders run.
-RunResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const Options& options){
-    const double warmupSeconds = 10.0;
-
-    Simulator simulator;
-    Exchange exchange{simulator};
-    std::optional<NoiseTraders> noise;
-    std::optional<QueueReactiveTraders> queueReactive;
-    if(options.market == "qr"){
-        QueueReactiveConfig qrConfig;
-        qrConfig.seed = noiseConfig.seed;
-        qrConfig.bestBidPrice = noiseConfig.initialFair;
-        qrConfig.theta = options.theta;
-        qrConfig.thetaReinit = options.thetaReinit;
-        queueReactive.emplace(simulator, exchange, qrConfig);
-    }else{
-        noise.emplace(simulator, exchange, noiseConfig);
-    }
-    StatsCollector stats{simulator, exchange, static_cast<SimTime>(warmupSeconds * kSecond)};
-    Portfolio portfolio{simulator, exchange};
-    NaiveMarketMaker maker{simulator, exchange, portfolio, mmConfig};
-
-    const SimTime start = static_cast<SimTime>(warmupSeconds * kSecond);
-    if(noise) noise->Start();
-    if(queueReactive) queueReactive->Start();
-    stats.Start();
-    maker.Start(start);
-    simulator.Schedule(start, [&]{ portfolio.StartSampling(kSecond); });
-
-    const SimTime end = static_cast<SimTime>((warmupSeconds + durationSeconds) * kSecond);
-    simulator.RunUntil(end);
-
-    return RunResult{stats.Summary(end), portfolio.Summary(), portfolio.Samples()};
+ScenarioResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const Options& options){
+    ScenarioConfig config;
+    config.market = options.market == "qr" ? Market::QueueReactive : Market::Noise;
+    config.noise = noiseConfig;
+    config.theta = options.theta;
+    config.thetaReinit = options.thetaReinit;
+    config.maker = mmConfig;
+    config.warmupSeconds = 10.0;
+    config.durationSeconds = durationSeconds;
+    return RunScenario(config);
 }
 
-void PrintDetailed(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const RunResult& result){
+// Only printed on the queue-reactive market, so that the output of the noise market stays as it was.
+void PrintDecomposition(const PortfolioSummary& p, double priceMovesPerHour){
+    std::cout << "sources  : spread " << p.spreadPnl << ", inventory " << p.inventoryPnl << " (ticks x units)\n"
+              << "risk     : " << 100.0 * p.timeAtLimit << " % of the time at the inventory limit";
+    if(p.hourlyWindows >= 2) std::cout << ", std of the hourly PnL " << p.hourlyPnlStd;
+    std::cout << "\n"
+              << "markouts : " << p.markoutProfile[0] << " / " << p.markoutProfile[1] << " / " << p.markoutProfile[2]
+              << " / " << p.markoutProfile[3] << " ticks/unit after 0.1 / 1 / 10 / 60 s\n"
+              << "market   : " << priceMovesPerHour << " reference price moves per hour\n";
+}
+
+void PrintDetailed(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const ScenarioResult& result){
     const MarketSummary& market = result.market;
     const PortfolioSummary& p = result.portfolio;
 
@@ -182,7 +167,7 @@ void PrintDetailed(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmCo
                 << "self-trades: " << p.selfTrades << "\n";
 }
 
-void PrintSeedLine(std::uint64_t seed, const RunResult& result){
+void PrintSeedLine(std::uint64_t seed, const ScenarioResult& result){
     const PortfolioSummary& p = result.portfolio;
 
     const std::ios_base::fmtflags flags = std::cout.flags();
@@ -211,31 +196,7 @@ void WriteCsv(const std::string& path, const std::vector<PnlSample>& samples){
     std::cout << "PnL samples written to " << path << "\n";
 }
 
-struct Stat{
-    double mean{};
-    double stdError{};   // sample standard deviation / sqrt(n)
-};
-
-Stat Aggregate(const std::vector<double>& values){
-    Stat stat;
-    const std::size_t n = values.size();
-    if(n == 0) return stat;
-
-    stat.mean = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(n);
-    if(n < 2) return stat;
-
-    double sumSquares = 0.0;
-    for(const double val : values){
-        sumSquares += (val - stat.mean) * (val - stat.mean);
-    }
-
-    const double variance = sumSquares / static_cast<double>(n - 1);
-    stat.stdError = std::sqrt(variance) / std::sqrt(static_cast<double>(n));
-
-    return stat;
-}
-
-void PrintStat(const std::string& name, const Stat& stat, int precision){
+void PrintStat(const std::string& name, const SampleStats& stat, int precision){
     const std::ios_base::fmtflags flags = std::cout.flags();
     const std::streamsize oldPrecision = std::cout.precision();
 
@@ -252,7 +213,7 @@ int main(int argc, char* argv[]){
 
     if(options.seeds > 1 && !options.csv.empty()) std::cerr << "Note: --csv is ignored when --seeds > 1\n";
 
-    std::vector<double> pnl, markout1s, avgAbsPosition, fills;
+    std::vector<double> pnl, markout1s, avgAbsPosition, fills, spreadPnl, inventoryPnl, timeAtLimit;
 
     for(int i = 0; i < options.seeds; ++i){
         NoiseConfig noiseConfig;
@@ -270,19 +231,23 @@ int main(int argc, char* argv[]){
         if(options.strategy == "as"){
             mmConfig.strategy = Strategy::AvellanedaStoikov;
             mmConfig.avellaneda.gamma = options.gamma;
-            mmConfig.avellaneda.sigma = options.sigma;
-            mmConfig.avellaneda.k = options.k;
+            mmConfig.avellaneda.sigma = *options.sigma;
+            mmConfig.avellaneda.k = *options.k;
         }
 
-        const RunResult result = RunOnce(noiseConfig, mmConfig, options.duration, options);
+        const ScenarioResult result = RunOnce(noiseConfig, mmConfig, options.duration, options);
 
         pnl.push_back(result.portfolio.totalPnl);
         markout1s.push_back(result.portfolio.markout1s);
         avgAbsPosition.push_back(result.portfolio.avgAbsPosition);
         fills.push_back(static_cast<double>(result.portfolio.fills));
+        spreadPnl.push_back(result.portfolio.spreadPnl);
+        inventoryPnl.push_back(result.portfolio.inventoryPnl);
+        timeAtLimit.push_back(100.0 * result.portfolio.timeAtLimit);
 
         if(options.seeds == 1){
             PrintDetailed(noiseConfig, mmConfig, options.duration, result);
+            if(options.market == "qr") PrintDecomposition(result.portfolio, result.priceMovesPerHour);
             if(!options.csv.empty()) WriteCsv(options.csv, result.samples);
         }else{
             PrintSeedLine(noiseConfig.seed, result);
@@ -303,11 +268,16 @@ int main(int argc, char* argv[]){
         std::cout << ", market maker refresh " << options.quoteInterval << " ms"
                   << " (mean +/- standard error)\n";
 
-        PrintStat("PnL", Aggregate(pnl), 1);
-        PrintStat("markout 1 s", Aggregate(markout1s), 3);
-        PrintStat("avg |pos|", Aggregate(avgAbsPosition), 1);
-        PrintStat("fills", Aggregate(fills), 0);
-        
+        PrintStat("PnL", Summarize(pnl), 1);
+        PrintStat("markout 1 s", Summarize(markout1s), 3);
+        PrintStat("avg |pos|", Summarize(avgAbsPosition), 1);
+        PrintStat("fills", Summarize(fills), 0);
+        if(options.market == "qr"){   // not on the noise market, whose output stays as it was
+            PrintStat("spread PnL", Summarize(spreadPnl), 1);
+            PrintStat("inventory PnL", Summarize(inventoryPnl), 1);
+            PrintStat("% at limit", Summarize(timeAtLimit), 1);
+        }
+
         int negPnlCounter = 0;
         for(double p : pnl) if(p < 0) negPnlCounter++;
         std::cout << "Number of negative seeds with a negative PnL: " << negPnlCounter << "/" << options.seeds << "\n";

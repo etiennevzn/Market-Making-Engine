@@ -7,7 +7,9 @@
 Portfolio::Portfolio(Simulator& simulator, Exchange& exchange) :
     simulator_(simulator),
     exchange_(exchange),
-    lastMid_(std::numeric_limits<double>::quiet_NaN())
+    lastMid_(std::numeric_limits<double>::quiet_NaN()),
+    quoteMid_(std::numeric_limits<double>::quiet_NaN()),
+    referenceMid_(std::numeric_limits<double>::quiet_NaN())
 {
     exchange_.AddTradeListener([this](const Trade& trade, SimTime time){ OnTrade(trade, time); });
 }
@@ -41,6 +43,8 @@ void Portfolio::OnOwnFill(OrderId orderId, Side side, const Trade& trade, SimTim
     const Quantity quantity = trade.GetQuantity();
     const Price price = trade.GetPrice(); // price of the resting order
 
+    TrackPnlSources(side, price, quantity);
+    TrackTimeAtLimit();
     ApplyFill(side, price, quantity);
     fills_.push_back(FillRecord{time, side, price, quantity});
     volume_ += quantity;
@@ -51,6 +55,34 @@ void Portfolio::OnOwnFill(OrderId orderId, Side side, const Trade& trade, SimTim
 
     ScheduleMarkout(0, kShortHorizon, side, price, quantity);
     ScheduleMarkout(1, kLongHorizon, side, price, quantity);
+    ScheduleMarkout(2, kMarkoutProfile[0], side, price, quantity);
+    ScheduleMarkout(3, kMarkoutProfile[2], side, price, quantity);
+    ScheduleMarkout(4, kMarkoutProfile[3], side, price, quantity);
+}
+
+void Portfolio::TrackPnlSources(Side side, Price price, Quantity quantity){
+    // The mid the quotes were priced from: the book mid can already have moved, if this fill emptied the queue.
+    // (The book mid is read without CurrentMid(), which would update lastMid_ and so change the other measures.)
+    double mid = quoteMid_;
+    if(std::isnan(mid)){
+        const auto bid = exchange_.Book().BestBid();
+        const auto ask = exchange_.Book().BestAsk();
+        mid = bid && ask ? 0.5 * (static_cast<double>(*bid) + static_cast<double>(*ask)) : lastMid_;
+    }
+    if(std::isnan(mid)) mid = static_cast<double>(price);   // no mid ever seen: the whole fill counts as inventory PnL
+
+    const double sign = side == Side::Buy ? 1.0 : -1.0;
+    spreadPnl_ += sign * static_cast<double>(quantity) * (mid - static_cast<double>(price));
+    // The position held since the previous fill earned the change of the reference mid since then.
+    if(!std::isnan(referenceMid_)) inventoryPnl_ += static_cast<double>(position_) * (mid - referenceMid_);
+    referenceMid_ = mid;
+}
+
+void Portfolio::TrackTimeAtLimit(){
+    const SimTime now = simulator_.Now();
+    if(measureStart_ >= 0 && positionLimit_ > 0 && std::abs(position_) >= positionLimit_)
+        atLimitTime_ += now - std::max(lastPositionChange_, measureStart_);
+    lastPositionChange_ = now;
 }
 
 void Portfolio::ApplyFill(Side side, Price price, Quantity quantity){
@@ -99,6 +131,7 @@ void Portfolio::ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side 
 
 void Portfolio::StartSampling(SimTime interval){
     sampleInterval_ = interval;
+    measureStart_ = simulator_.Now();
     simulator_.ScheduleAfter(0, [this]{ TakeSample(); });
 }
 
@@ -134,5 +167,44 @@ PortfolioSummary Portfolio::Summary() const{
     if(!samples_.empty()) s.avgAbsPosition = absSum / static_cast<double>(samples_.size());
 
     s.maxAbsPosition = std::max(s.maxAbsPosition, maxAbsPosition_); // exact: updated at every fill, not only at the samples
+
+    const auto markout = [this](std::size_t i){ return markoutQty_[i] > 0 ? markoutSum_[i] / markoutQty_[i] : 0.0; };
+    s.markoutProfile = {markout(2), markout(0), markout(3), markout(4)};
+
+    s.spreadPnl = spreadPnl_;
+    s.inventoryPnl = inventoryPnl_;
+    if(!std::isnan(mid) && !std::isnan(referenceMid_)) s.inventoryPnl += static_cast<double>(position_) * (mid - referenceMid_);
+
+    // PnL at the start of each 1-hour window: the first sample at or after it.
+    std::vector<double> boundaries;
+    if(!samples_.empty()){
+        SimTime next = samples_.front().time;
+        for(const auto& sample : samples_){
+            if(sample.time >= next){
+                boundaries.push_back(sample.totalPnl);
+                next += kRiskWindow;
+            }
+        }
+    }
+    s.hourlyWindows = boundaries.size() > 1 ? boundaries.size() - 1 : 0;
+    s.hourlyPnlStd = std::numeric_limits<double>::quiet_NaN();
+    if(s.hourlyWindows >= 2){
+        double mean = 0;
+        for(std::size_t i = 1; i < boundaries.size(); ++i) mean += boundaries[i] - boundaries[i - 1];
+        mean /= static_cast<double>(s.hourlyWindows);
+        double squares = 0;
+        for(std::size_t i = 1; i < boundaries.size(); ++i){
+            const double d = boundaries[i] - boundaries[i - 1] - mean;
+            squares += d * d;
+        }
+        s.hourlyPnlStd = std::sqrt(squares / static_cast<double>(s.hourlyWindows - 1));
+    }
+
+    if(measureStart_ >= 0 && positionLimit_ > 0){
+        const SimTime now = simulator_.Now();
+        SimTime atLimit = atLimitTime_;
+        if(std::abs(position_) >= positionLimit_) atLimit += now - std::max(lastPositionChange_, measureStart_);
+        if(now > measureStart_) s.timeAtLimit = static_cast<double>(atLimit) / static_cast<double>(now - measureStart_);
+    }
     return s;
 }

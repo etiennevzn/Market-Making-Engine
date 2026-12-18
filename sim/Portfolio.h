@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -35,6 +36,15 @@ struct PortfolioSummary{
     double markout1s{};              // average, per unit, of (mid 1 s after the fill - fill price), sign = our side
     double markout5s{};
     std::uint64_t selfTrades{};      // trades between two of our own orders (must stay 0)
+
+    // Decomposition of the total PnL (spreadPnl + inventoryPnl = totalPnl). Each fill is valued at the reference mid,
+    // i.e. the mid the market maker priced its quotes from (SetQuoteMid), or the book mid if it never gave one:
+    double spreadPnl{};              // sum over fills of q * (reference mid - price), sign = our side: earned by trading
+    double inventoryPnl{};           // sum of position * (change of the reference mid): earned or lost by holding
+    double hourlyPnlStd{};           // std of the PnL changes over consecutive 1-hour windows (NaN with fewer than 2)
+    std::size_t hourlyWindows{};
+    double timeAtLimit{};            // share of the time with |position| >= the position limit (0 if no limit set)
+    std::array<double, 4> markoutProfile{};   // markouts after kMarkoutProfile[i], same convention as markout1s
 };
 
 // Our own book-keeping: which orders are ours, how much of each is left, and what our fills did to
@@ -46,8 +56,13 @@ class Portfolio{
 public:
     static constexpr SimTime kShortHorizon = 1 * kSecond;
     static constexpr SimTime kLongHorizon = 5 * kSecond;
+    static constexpr std::array<SimTime, 4> kMarkoutProfile{100 * kMillisecond, 1 * kSecond, 10 * kSecond, 60 * kSecond};
+    static constexpr SimTime kRiskWindow = 3600 * kSecond;   // window of hourlyPnlStd
 
     Portfolio(Simulator& simulator, Exchange& exchange);
+
+    void SetPositionLimit(std::int64_t limit) {positionLimit_ = limit;}   // for timeAtLimit; 0 = no limit
+    void SetQuoteMid(double mid) {quoteMid_ = mid;}                       // mid the current quotes were priced from
 
     void RegisterOrder(OrderId orderId, Side side, Quantity quantity);
     void ForgetOrder(OrderId orderId);
@@ -76,6 +91,8 @@ private:
     void ApplyFillImpl(Side side, Price price, Quantity quantity);
     void TakeSample();
     void ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side side, Price price, Quantity quantity);
+    void TrackPnlSources(Side side, Price price, Quantity quantity);   // before the fill changes the position
+    void TrackTimeAtLimit();                                           // idem
 
     Simulator& simulator_;
     Exchange& exchange_;
@@ -92,7 +109,18 @@ private:
     SimTime sampleInterval_{kSecond};
     std::uint64_t volume_{0};
     std::uint64_t selfTrades_{0};
-    double markoutSum_[2]{0, 0};
-    double markoutQty_[2]{0, 0};
+    // Markout horizons: 0 = kShortHorizon, 1 = kLongHorizon, then kMarkoutProfile[0], [2], [3] (its [1] is kShortHorizon).
+    static constexpr std::size_t kMarkouts = 5;
+    double markoutSum_[kMarkouts]{};
+    double markoutQty_[kMarkouts]{};
     mutable double lastMid_;
+
+    std::int64_t positionLimit_{0};
+    double quoteMid_;
+    double spreadPnl_{0};
+    double inventoryPnl_{0};          // up to referenceMid_; the rest is added in Summary()
+    double referenceMid_;             // reference mid of the last fill
+    SimTime measureStart_{-1};        // StartSampling time; -1 = not started
+    SimTime lastPositionChange_{0};
+    SimTime atLimitTime_{0};
 };

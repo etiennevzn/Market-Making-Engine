@@ -62,6 +62,20 @@ struct QueueReactiveConfig{
     // Model III (section 3.1 of the paper). With both at 0 the reference price never moves: Model I.
     double theta = 0.0;              // probability that the reference price moves when a best queue becomes empty
     double thetaReinit = 0.0;        // probability, when it moves, that the whole book is redrawn from pi (exogenous news)
+
+    // false: a queue's size n counts this flow's orders only; the orders of other participants (the market maker) sit
+    // in the same FIFO queue but the flow does not see them.
+    // true: n is the size of the whole queue, as in the paper (whose intensities were measured on the whole book):
+    // n = this flow's orders + ceil(volume of the others / aesVolume). Then
+    //   - the limit and market order intensities use this n;
+    //   - the cancellation intensity is lambdaC(n) * (own orders / n): the others cancel their orders themselves, this
+    //     flow only cancels its own share (assumption 4 of the paper, section 2.5);
+    //   - a best queue is empty when nobody is left in it, the others included;
+    //   - when a queue is drawn from pi (entering the window, redraw), the n drawn is the whole queue: the flow only
+    //     posts what is missing;
+    //   - any change of the book by someone else (an order posted, cancelled or traded) updates the intensities.
+    // Without other participants both settings give exactly the same flow.
+    bool countOtherOrders = false;
 };
 
 struct QrPriceCounters{
@@ -94,9 +108,10 @@ struct QrEvent{
 // simulator's heap but does nothing when it fires). Rescheduling at any time is exact because the exponential
 // distribution is memoryless.
 //
-// Link with the real book: a queue's size n is the number of this flow's resting orders at its price. Orders of other
-// participants (the market maker) at the same price are not counted in n and are never cancelled by this flow, but they
-// do sit in the same FIFO queue, so a market order may fill them instead of a noise order.
+// Link with the real book: by default a queue's size n is the number of this flow's resting orders at its price. Orders
+// of other participants (the market maker) at the same price are not counted in n, but they do sit in the same FIFO
+// queue, so a market order may fill them instead of a noise order. With countOtherOrders they are counted (see the
+// config). In both cases this flow never cancels them.
 //
 // Reference price (Model III, section 3.1 of the paper). When a best queue becomes empty (its last order cancelled or
 // consumed by a market order, by this flow or by someone else), the mid-price moves: with probability theta the reference
@@ -121,13 +136,14 @@ public:
 
     double ReferencePrice() const {return static_cast<double>(bestBid_) + 0.5;}   // half a tick above Q-1
     Price LevelPrice(Side side, int level) const;
-    int QueueSize(Side side, int level) const;
+    int QueueSize(Side side, int level) const;        // this flow's orders
+    int TotalQueueSize(Side side, int level) const;   // the n the intensities use: QueueSize, plus the others if countOtherOrders
     const std::vector<OrderId>& QueueOrders(Side side, int level) const;
     const std::vector<double>& Stationary(int level) const {return stationary_[level - 1];}
     std::uint64_t EventCount() const {return eventCount_;}
     const QrPriceCounters& PriceCounters() const {return priceCounters_;}
 
-    // Time (in seconds) spent by the queue at each size n since Start() or the last ResetOccupancy(), index = n.
+    // Time (in seconds) spent by the queue at each size n (TotalQueueSize) since Start() or the last ResetOccupancy(), index = n.
     std::vector<double> OccupancyTime(Side side, int level) const;
     void ResetOccupancy();
 
@@ -158,12 +174,17 @@ private:
     static constexpr std::array<int, kQueues> kByPrice{2, 1, 0, 3, 4, 5};
 
     int DrawSize(int level, Rng& rng) const;   // a queue size drawn from pi of that level
-    void Fill(Queue& queue, Rng& rng);         // posts a size drawn from pi into an empty queue
+    void Fill(Queue& queue, Rng& rng);         // a queue without own orders: brings its size to a size drawn from pi
+
+    int OtherUnits(const Queue& queue) const;  // ceil(volume of the others / aesVolume); 0 unless countOtherOrders
+    int TotalSize(const Queue& queue) const;
+    void OnBookChange();                       // countOtherOrders: the book was changed by someone else
+    void DetectDepletions();                   // countOtherOrders: a best queue whose total size just became 0
+    void SnapshotSizes();                      // sizes in force from now on (occupancy, change detection)
     void SetPrices();                          // queue prices from bestBid_
     void OnBestQueueDepleted(Side side);       // Model III: maybe move the reference price
     void MoveReferencePrice(int direction, bool reinit);
 
-    double LimitRate(const Queue& queue) const;
     void Reschedule();
     void OnEvent(std::uint64_t version);
 
@@ -202,7 +223,10 @@ private:
     std::uint64_t eventCount_{0};
 
     bool inEvent_{false};                 // true while one of our own events is being processed
+    bool started_{false};
     std::array<bool, 2> depleted_{};      // best queue emptied, hook pending (0 = bid, 1 = ask)
+    std::array<bool, 2> bestEmpty_{};     // countOtherOrders: was the best queue empty at the last check
+    std::array<int, kQueues> sizes_{};    // TotalSize of each queue since the last change of state
     SimTime lastChange_{0};
 
     std::function<void(const QrEvent&)> eventListener_;

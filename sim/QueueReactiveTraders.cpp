@@ -118,6 +118,9 @@ QueueReactiveTraders::QueueReactiveTraders(Simulator& simulator, Exchange& excha
     // Our orders can also disappear because someone else traded with them (the market maker crossing the spread,
     // or a market order that first filled the market maker and then one of ours): the sizes must follow.
     exchange_.AddTradeListener([this](const Trade& trade, SimTime){ OnTrade(trade); });
+
+    // The queue sizes then depend on the orders of the others: every change they make to the book can change them.
+    if(config_.countOtherOrders) exchange_.AddBookListener([this]{ OnBookChange(); });
 }
 
 Price QueueReactiveTraders::LevelPrice(Side side, int level) const{
@@ -126,6 +129,24 @@ Price QueueReactiveTraders::LevelPrice(Side side, int level) const{
 
 int QueueReactiveTraders::QueueSize(Side side, int level) const{
     return static_cast<int>(queues_[Index(side, level)].orders.size());
+}
+
+int QueueReactiveTraders::TotalQueueSize(Side side, int level) const{
+    return TotalSize(queues_[Index(side, level)]);
+}
+
+int QueueReactiveTraders::OtherUnits(const Queue& queue) const{
+    if(!config_.countOtherOrders) return 0;
+    const Quantity total = exchange_.Book().QuantityAt(queue.side, queue.price);
+    Quantity own = 0;
+    for(const OrderId id : queue.orders)
+        if(const auto remaining = exchange_.Book().RemainingQuantity(id)) own += *remaining;
+    const Quantity others = total > own ? total - own : 0;
+    return static_cast<int>((others + config_.aesVolume - 1) / config_.aesVolume);   // a started unit counts as one
+}
+
+int QueueReactiveTraders::TotalSize(const Queue& queue) const{
+    return static_cast<int>(queue.orders.size()) + OtherUnits(queue);
 }
 
 const std::vector<OrderId>& QueueReactiveTraders::QueueOrders(Side side, int level) const{
@@ -152,8 +173,9 @@ int QueueReactiveTraders::DrawSize(int level, Rng& rng) const{
     return static_cast<int>(pi.size()) - 1;
 }
 
+// The size drawn is the size of the whole queue: with countOtherOrders, the others' orders already there count in it.
 void QueueReactiveTraders::Fill(Queue& queue, Rng& rng){
-    const int size = DrawSize(queue.level, rng);
+    const int size = DrawSize(queue.level, rng) - OtherUnits(queue);
     for(int k = 0; k < size; ++k) InsertOrder(queue);
 }
 
@@ -161,25 +183,51 @@ void QueueReactiveTraders::Start(){
     // Initial book: each queue drawn independently from its stationary distribution (queues are independent in Model I).
     for(Queue& queue : queues_) Fill(queue, initRng_);
 
+    for(int s = 0; s < 2; ++s) bestEmpty_[s] = TotalSize(queues_[Index(s == 0 ? Side::Buy : Side::Sell, 1)]) == 0;
     lastChange_ = simulator_.Now();
+    started_ = true;
     Reschedule();
 }
 
-double QueueReactiveTraders::LimitRate(const Queue& queue) const{
-    const int size = static_cast<int>(queue.orders.size());
-    return size >= config_.nMax ? 0.0 : Params(queue).Limit(size);
+void QueueReactiveTraders::SnapshotSizes(){
+    for(int q = 0; q < kQueues; ++q) sizes_[q] = TotalSize(queues_[q]);
+}
+
+// Someone else posted, cancelled or traded: if a queue size changed, the scheduled event used outdated rates.
+void QueueReactiveTraders::OnBookChange(){
+    if(!started_ || inEvent_) return;   // our own changes are handled where they are made
+
+    bool changed = false;
+    for(int q = 0; q < kQueues && !changed; ++q) changed = TotalSize(queues_[q]) != sizes_[q];
+    if(!changed) return;
+
+    AccumulateOccupancy();   // the time since the last change is charged to the sizes in force until now (sizes_)
+    DetectDepletions();
+    FlushDepletions();
+    Reschedule();
+}
+
+void QueueReactiveTraders::DetectDepletions(){
+    for(int s = 0; s < 2; ++s){
+        const bool empty = TotalSize(queues_[Index(s == 0 ? Side::Buy : Side::Sell, 1)]) == 0;
+        if(empty && !bestEmpty_[s]) depleted_[s] = true;
+        bestEmpty_[s] = empty;
+    }
 }
 
 void QueueReactiveTraders::Reschedule(){
     ++version_;   // any event scheduled before is now stale
 
+    SnapshotSizes();
     totalRate_ = 0.0;
     for(int q = 0; q < kQueues; ++q){
         const Queue& queue = queues_[q];
-        const int size = static_cast<int>(queue.orders.size());
+        const int size = sizes_[q];
+        const int own = static_cast<int>(queue.orders.size());
 
-        rates_[q][kLimit] = LimitRate(queue);
+        rates_[q][kLimit] = size >= config_.nMax ? 0.0 : Params(queue).Limit(size);
         rates_[q][kCancel] = Params(queue).Cancel(size);
+        if(own < size) rates_[q][kCancel] *= static_cast<double>(own) / static_cast<double>(size);   // only our share
         rates_[q][kMarket] = queue.level == 1 ? Params(queue).Market(size) : 0.0;   // market orders only at level 1
 
         totalRate_ += rates_[q][kLimit] + rates_[q][kCancel] + rates_[q][kMarket];
@@ -229,9 +277,10 @@ void QueueReactiveTraders::OnEvent(std::uint64_t version){
     ++eventCount_;
     if(eventListener_){
         eventListener_(QrEvent{simulator_.Now(), queue.side, queue.level, static_cast<QrEventType>(chosenType), id,
-                               static_cast<int>(queue.orders.size())});
+                               TotalSize(queue)});
     }
 
+    if(config_.countOtherOrders) DetectDepletions();   // otherwise RemoveFromQueue flags the depletions
     FlushDepletions();
     Reschedule();
 }
@@ -279,8 +328,9 @@ void QueueReactiveTraders::OnTrade(const Trade& trade){
     ForgetIfGone(trade.GetBidTrade().orderId_);
     ForgetIfGone(trade.GetAskTrade().orderId_);
 
-    // A change caused by someone else: the scheduled event used outdated rates.
-    if(queueOf_.size() != before && !inEvent_){
+    // A change caused by someone else: the scheduled event used outdated rates. (With countOtherOrders, OnBookChange
+    // handles it: it runs after every change of the book by someone else, trades included.)
+    if(queueOf_.size() != before && !inEvent_ && !config_.countOtherOrders){
         FlushDepletions();
         Reschedule();
     }
@@ -304,15 +354,17 @@ void QueueReactiveTraders::RemoveFromQueue(Queue& queue, OrderId id){
     queue.orders.pop_back();
     queueOf_.erase(id);
 
-    if(queue.level == 1 && queue.orders.empty()) depleted_[queue.side == Side::Buy ? 0 : 1] = true;
+    // With countOtherOrders the queue is not empty while others are in it: DetectDepletions decides instead.
+    if(!config_.countOtherOrders && queue.level == 1 && queue.orders.empty()) depleted_[queue.side == Side::Buy ? 0 : 1] = true;
 }
 
 void QueueReactiveTraders::AccumulateOccupancy(){
     const SimTime now = simulator_.Now();
     if(now > lastChange_){
         const double elapsed = static_cast<double>(now - lastChange_) / static_cast<double>(kSecond);
-        for(Queue& queue : queues_){
-            const std::size_t size = queue.orders.size();
+        for(int q = 0; q < kQueues; ++q){   // the sizes in force since the last change (taken by Reschedule)
+            Queue& queue = queues_[q];
+            const auto size = static_cast<std::size_t>(sizes_[q]);
             if(queue.occupancy.size() <= size) queue.occupancy.resize(size + 1, 0.0);
             queue.occupancy[size] += elapsed;
         }
@@ -326,7 +378,7 @@ std::vector<double> QueueReactiveTraders::OccupancyTime(Side side, int level) co
 
     const SimTime now = simulator_.Now();
     if(now > lastChange_){   // time spent in the current state, not charged yet
-        const std::size_t size = queue.orders.size();
+        const auto size = static_cast<std::size_t>(sizes_[Index(side, level)]);
         if(occupancy.size() <= size) occupancy.resize(size + 1, 0.0);
         occupancy[size] += static_cast<double>(now - lastChange_) / static_cast<double>(kSecond);
     }
@@ -359,7 +411,7 @@ void QueueReactiveTraders::FlushDepletions(){
 // The mid-price has just moved away from the emptied side; the reference price follows it with probability theta.
 void QueueReactiveTraders::OnBestQueueDepleted(Side side){
     if(config_.theta <= 0.0) return;   // Model I: no draw at all
-    if(QueueSize(side, 1) != 0) return;
+    if(TotalQueueSize(side, 1) != 0) return;
     if(!priceRng_.Bernoulli(config_.theta)) return;
 
     const bool reinit = config_.thetaReinit > 0.0 && priceRng_.Bernoulli(config_.thetaReinit);
@@ -414,6 +466,9 @@ void QueueReactiveTraders::MoveReferencePrice(int direction, bool reinit){
         // Only the queue entering the window (Q3 going up, Q-3 going down) is new: drawn from pi.
         Fill(queues_[kByPrice[direction > 0 ? kQueues - 1 : 0]], redrawRng_);
     }
+
+    // The best queues are new: a queue that is empty now (the old Q1 becoming Q-1 going up) was not emptied by an event.
+    for(int s = 0; s < 2; ++s) bestEmpty_[s] = TotalSize(queues_[Index(s == 0 ? Side::Buy : Side::Sell, 1)]) == 0;
 
     inEvent_ = wasInEvent;
     ++priceCounters_.moves;

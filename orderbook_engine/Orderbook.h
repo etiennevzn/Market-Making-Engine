@@ -80,4 +80,6 @@ public:
     std::optional<Price> BestAsk() const;
     std::size_t Size() const;
     OrderbookLevelInfos GetOrderInfos() const;
+    Quantity QuantityAt(Side side, Price price) const;                 //remaining quantity resting at that price on that side (0 if none)
+    std::optional<Quantity> RemainingQuantity(OrderId orderId) const;  //nullopt if the order is not resting
 };

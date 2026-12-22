@@ -119,6 +119,39 @@ TEST(RiskMeasures, TimeAtTheInventoryLimit){
     EXPECT_NEAR(pf.Summary().timeAtLimit, (30.0 + 50.0) / 200.0, 1e-12);
 }
 
+TEST(RiskMeasures, PickedOffFills){
+    Simulator sim; Exchange ex{sim}; Portfolio pf{sim, ex};
+    ex.Submit(Limit(100, Side::Buy, 98, 50));
+    ex.Submit(Limit(101, Side::Sell, 102, 50));
+    pf.SetQuoteMid(100.0);
+
+    // t = 0: our bid at 99 is hit for 10, then 50 ms later the market drops to bid 96 / ask 98 (mid 97): 100 ms after
+    // the fill the mid is 3 ticks below the reference mid -> picked off, PnL 10 * (97 - 99) = -20.
+    pf.RegisterOrder(1, Side::Buy, 10);
+    ex.Submit(Limit(1, Side::Buy, 99, 10, 1));
+    ex.Submit(Limit(102, Side::Sell, 99, 10));
+    sim.Schedule(50 * kMillisecond, [&]{
+        ex.Cancel(100);
+        ex.Cancel(101);
+        ex.Submit(Limit(103, Side::Buy, 96, 50));
+        ex.Submit(Limit(104, Side::Sell, 98, 50));
+    });
+    // t = 1 s: quotes priced from mid 97, our ask at 97 (inside the 96 / 98 spread) is lifted for 4 and the mid
+    // stays at 97 -> not picked off. Share = 10 / 14.
+    sim.Schedule(1 * kSecond, [&]{
+        pf.SetQuoteMid(97.0);
+        pf.RegisterOrder(2, Side::Sell, 4);
+        ex.Submit(Limit(2, Side::Sell, 97, 4, 1));
+        ex.Submit(Limit(105, Side::Buy, 97, 4));
+    });
+    sim.RunUntil(2 * kSecond);
+
+    const PortfolioSummary s = pf.Summary();
+    EXPECT_EQ(s.fills, 2u);
+    EXPECT_NEAR(s.pickedOffShare, 10.0 / 14.0, 1e-12);
+    EXPECT_DOUBLE_EQ(s.pickedOffPnl, -20.0);
+}
+
 TEST(RiskMeasures, HourlyWindowsAndMarkoutProfile){
     const PortfolioSummary threeHours = RunScenario(QrScenario(5, 3.0, Strategy::Naive)).portfolio;
     EXPECT_EQ(threeHours.hourlyWindows, 3u);

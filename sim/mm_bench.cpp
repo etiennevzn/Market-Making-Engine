@@ -42,6 +42,8 @@ struct Options{
     std::optional<double> sigma;
     std::optional<double> k;
     double quoteIntervalMs = 100.0;
+    int quoteSize = MarketMakerConfig{}.quoteSize;
+    bool countMm = false;   // qr: the flow sees the market maker's orders
     int jobs = 0;   // 0 = one per hardware thread
     std::string baseline;   // name of the reference configuration; default: the first one
     std::string csv;
@@ -50,7 +52,8 @@ struct Options{
 void PrintUsage(){
     std::cerr << "Usage: mm_bench [--seed N] [--seeds K] [--hours H] [--warmup M] [--market qr|noise]\n"
               << "                [--theta T] [--theta-reinit R] [--naive-offsets LIST] [--as-gammas LIST]\n"
-              << "                [--sigma S] [--k K] [--quote-interval MS] [--baseline NAME] [--jobs J] [--csv FILE]\n"
+              << "                [--sigma S] [--k K] [--quote-interval MS] [--quote-size N] [--qr-count-mm]\n"
+              << "                [--baseline NAME] [--jobs J] [--csv FILE]\n"
               << "  --seed N            first seed (default 42); the seeds are N .. N+K-1, the same for every configuration\n"
               << "  --seeds K           number of seeds (default 30)\n"
               << "  --hours H           simulated hours per run, after the warm-up (default 8)\n"
@@ -63,6 +66,8 @@ void PrintUsage(){
               << "  --sigma S           AS volatility, ticks/sqrt(s) (default: 0.164 on qr, 1 on noise)\n"
               << "  --k K               AS fill intensity decay, per tick (default: 2.81 on qr, 1.5 on noise)\n"
               << "  --quote-interval MS market maker refresh interval (default 100)\n"
+              << "  --quote-size N      lots per quote (default 10)\n"
+              << "  --qr-count-mm       qr: the flow counts the market maker's orders in the queue sizes (default: it ignores them)\n"
               << "  --baseline NAME     configuration the others are compared with, e.g. naive-0 (default: the first)\n"
               << "  --jobs J            parallel runs (default: number of hardware threads)\n"
               << "  --csv FILE          one row per (configuration, seed)\n";
@@ -87,6 +92,7 @@ Options ParseArgs(int argc, char* argv[]){
         for(int i = 1; i < argc; ++i){
             const std::string name = argv[i];
             if(name == "--help"){ PrintUsage(); std::exit(0); }
+            if(name == "--qr-count-mm"){ o.countMm = true; continue; }   // flag, no value
             if(i + 1 >= argc) throw std::invalid_argument("missing value for " + name);
             const std::string value = argv[++i];
 
@@ -102,6 +108,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--sigma") o.sigma = std::stod(value);
             else if(name == "--k") o.k = std::stod(value);
             else if(name == "--quote-interval") o.quoteIntervalMs = std::stod(value);
+            else if(name == "--quote-size") o.quoteSize = std::stoi(value);
             else if(name == "--baseline") o.baseline = value;
             else if(name == "--jobs") o.jobs = std::stoi(value);
             else if(name == "--csv") o.csv = value;
@@ -119,6 +126,8 @@ Options ParseArgs(int argc, char* argv[]){
         if(!o.k) o.k = o.market == "qr" ? kQrK : 1.5;
         if(*o.sigma <= 0.0 || *o.k <= 0.0) throw std::invalid_argument("--sigma and --k must be positive");
         if(o.quoteIntervalMs <= 0.0) throw std::invalid_argument("--quote-interval must be positive");
+        if(o.quoteSize < 1) throw std::invalid_argument("--quote-size must be at least 1");
+        if(o.countMm && o.market != "qr") throw std::invalid_argument("--qr-count-mm only applies to --market qr");
         if(o.jobs < 0) throw std::invalid_argument("--jobs must be non-negative");
     }catch(const std::exception& error){
         std::cerr << "Error: " << error.what() << "\n";
@@ -154,6 +163,8 @@ ScenarioConfig MakeScenario(const Options& o, const Configuration& c, std::uint6
     s.noise.seed = seed;
     s.theta = o.theta;
     s.thetaReinit = o.thetaReinit;
+    s.countOtherOrders = o.countMm;
+    s.maker.quoteSize = static_cast<Quantity>(o.quoteSize);
     s.maker.strategy = c.strategy;
     s.maker.offsetTicks = c.offset;
     s.maker.quoteInterval = std::max<SimTime>(1, std::llround(o.quoteIntervalMs * static_cast<double>(kMillisecond)));
@@ -168,7 +179,7 @@ ScenarioConfig MakeScenario(const Options& o, const Configuration& c, std::uint6
 // The per-seed values compared across configurations.
 struct Row{
     double pnlPerHour{}, pnlPerUnit{}, spreadPerHour{}, inventoryPerHour{}, hourlyStd{}, maxDrawdown{};
-    double avgAbsPosition{}, timeAtLimit{}, markout1s{}, movesPerHour{};
+    double avgAbsPosition{}, timeAtLimit{}, markout1s{}, movesPerHour{}, pickedOff{};
 };
 
 Row ToRow(const ScenarioResult& r, double hours){
@@ -184,6 +195,7 @@ Row ToRow(const ScenarioResult& r, double hours){
     row.timeAtLimit = 100.0 * p.timeAtLimit;
     row.markout1s = p.markout1s;
     row.movesPerHour = r.priceMovesPerHour;
+    row.pickedOff = 100.0 * p.pickedOffShare;
     return row;
 }
 
@@ -201,7 +213,8 @@ void WriteCsv(const std::string& path, const Options& o, const std::vector<Confi
     if(!csv) throw std::runtime_error("cannot open " + path);
     csv << "config,strategy,offset,gamma,sigma,k,seed,hours,total_pnl,pnl_per_hour,pnl_per_unit,spread_pnl,inventory_pnl,"
            "hourly_pnl_std,max_drawdown,avg_abs_position,max_abs_position,time_at_limit,fills,volume,market_volume,"
-           "markout_0.1s,markout_1s,markout_10s,markout_60s,price_moves_per_hour\n"
+           "markout_0.1s,markout_1s,markout_10s,markout_60s,price_moves_per_hour,"
+           "count_mm,quote_size,quote_interval_ms,picked_off_share,picked_off_pnl,eta,sigma_600s\n"
         << std::setprecision(10);
     for(std::size_t c = 0; c < configs.size(); ++c){
         for(int s = 0; s < o.seeds; ++s){
@@ -215,7 +228,8 @@ void WriteCsv(const std::string& path, const Options& o, const std::vector<Confi
                 << p.maxDrawdown << ',' << p.avgAbsPosition << ',' << p.maxAbsPosition << ',' << p.timeAtLimit << ','
                 << p.fills << ',' << p.volume << ',' << r.market.volume << ',' << p.markoutProfile[0] << ','
                 << p.markoutProfile[1] << ',' << p.markoutProfile[2] << ',' << p.markoutProfile[3] << ','
-                << r.priceMovesPerHour << '\n';
+                << r.priceMovesPerHour << ',' << (o.countMm ? 1 : 0) << ',' << o.quoteSize << ',' << o.quoteIntervalMs << ','
+                << p.pickedOffShare << ',' << p.pickedOffPnl << ',' << r.eta << ',' << r.sigma600 << '\n';
         }
     }
 }
@@ -237,10 +251,12 @@ int main(int argc, char* argv[]){
     }
 
     std::cout << "Market: " << (o.market == "qr" ? "queue-reactive Model III (theta " + Format(o.theta) + ", theta reinit "
-                                                   + Format(o.thetaReinit) + ")" : std::string{"noise traders (default settings)"})
+                                                   + Format(o.thetaReinit) + (o.countMm ? "), the flow sees the market maker's orders"
+                                                                                        : "), the flow ignores the market maker's orders")
+                                                 : std::string{"noise traders (default settings)"})
               << "\n" << o.seeds << " seeds (" << o.seed << " to " << o.seed + static_cast<std::uint64_t>(o.seeds) - 1 << "), "
               << o.hours << " h per run after " << o.warmupMinutes << " min of warm-up, quotes reviewed every "
-              << o.quoteIntervalMs << " ms; Avellaneda-Stoikov with sigma " << *o.sigma << ", k " << *o.k << "\n";
+              << o.quoteIntervalMs << " ms, " << o.quoteSize << " lots per quote; Avellaneda-Stoikov with sigma " << *o.sigma << ", k " << *o.k << "\n";
 
     // Every (configuration, seed) run is independent: they are spread over threads, each result stored at its place.
     std::vector<std::vector<ScenarioResult>> results(configs.size(), std::vector<ScenarioResult>(static_cast<std::size_t>(o.seeds)));
@@ -282,6 +298,7 @@ int main(int argc, char* argv[]){
               << std::setw(16) << "PnL/h" << std::setw(9) << "PnL/unit" << std::setw(10) << "spread/h" << std::setw(12) << "inventory/h"
               << std::setw(11) << "std 1h PnL" << std::setw(9) << "max DD" << std::setw(9) << "avg|pos|" << std::setw(9) << "% limit"
               << std::setw(11) << "markout1s" << std::setw(19) << "difference PnL/h";
+    std::cout << std::setw(11) << "picked %";
     if(o.market == "qr") std::cout << std::setw(9) << "moves/h";
     std::cout << "\n" << std::fixed;
 
@@ -306,7 +323,8 @@ int main(int argc, char* argv[]){
                   << std::setw(9) << std::setprecision(1) << Summarize(column(c, &Row::avgAbsPosition)).mean
                   << std::setw(9) << Summarize(column(c, &Row::timeAtLimit)).mean
                   << std::setw(11) << std::setprecision(3) << Summarize(column(c, &Row::markout1s)).mean
-                  << std::setw(19) << differenceText.str();
+                  << std::setw(19) << differenceText.str()
+                  << std::setw(11) << std::setprecision(1) << Summarize(column(c, &Row::pickedOff)).mean;
         if(o.market == "qr") std::cout << std::setw(9) << std::setprecision(1) << Summarize(column(c, &Row::movesPerHour)).mean;
         std::cout << "\n";
     }

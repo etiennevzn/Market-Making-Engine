@@ -36,6 +36,8 @@ struct Options{
     double reaction = NoiseConfig{}.repriceDelaySec;   // mean reaction delay of the requoting, in seconds
     double lifetime = NoiseConfig{}.meanLifetimeSec;   // mean lifetime of a noise limit order, in seconds
     double quoteInterval = static_cast<double>(MarketMakerConfig{}.quoteInterval) / static_cast<double>(kMillisecond);   // market maker quote refresh interval, in milliseconds
+    int quoteSize = MarketMakerConfig{}.quoteSize;
+    bool countMm = false;                              // qr only: the flow sees the market maker's orders
 };
 
 void PrintUsage(){
@@ -43,7 +45,7 @@ void PrintUsage(){
               << "              [--market M] [--theta T] [--theta-reinit R]\n"
               << "              [--strategy S] [--gamma G] [--sigma S] [--k K]\n"
               << "              [--reprice P] [--reaction S] [--lifetime S]\n"
-              << "              [--quote-interval MS] [--csv FILE]\n"
+              << "              [--quote-interval MS] [--quote-size N] [--qr-count-mm] [--csv FILE]\n"
               << "  --seed N       first seed (default 42)\n"
               << "  --seeds K      number of seeds: N, N+1, ... (default 1)\n"
               << "  --duration S   simulated seconds after warm-up (default 300)\n"
@@ -64,7 +66,9 @@ void PrintUsage(){
               << "  --reaction S   mean reaction delay of the requoting, in seconds (default 0.1)\n"
               << "  --lifetime S   mean lifetime of a noise limit order, in seconds (default 5)\n"
               << "  --csv FILE     PnL samples, only used when seeds == 1\n"
-              << "  --quote-interval MS  how often the market maker reviews its quotes, in milliseconds (default 100)\n";
+              << "  --quote-interval MS  how often the market maker reviews its quotes, in milliseconds (default 100)\n"
+              << "  --quote-size N       lots per quote (default 10)\n"
+              << "  --qr-count-mm        qr: the flow counts the market maker's orders in the queue sizes (default: it ignores them)\n";
 }
 
 Options ParseArgs(int argc, char* argv[]){
@@ -77,6 +81,10 @@ Options ParseArgs(int argc, char* argv[]){
             if(name == "--help"){
                 PrintUsage();
                 std::exit(0);
+            }
+            if(name == "--qr-count-mm"){   // flag, no value
+                options.countMm = true;
+                continue;
             }
 
             if(i + 1 >= argc) throw std::invalid_argument("missing value for " + name);
@@ -100,6 +108,7 @@ Options ParseArgs(int argc, char* argv[]){
             else if(name == "--reaction") options.reaction = std::stod(value);
             else if(name == "--lifetime") options.lifetime = std::stod(value);
             else if(name == "--quote-interval") options.quoteInterval = std::stod(value);
+            else if(name == "--quote-size") options.quoteSize = std::stoi(value);
             else throw std::invalid_argument("unknown option " + name);
         }
 
@@ -118,6 +127,8 @@ Options ParseArgs(int argc, char* argv[]){
         if(options.reaction <= 0.0) throw std::invalid_argument("--reaction must be positive");
         if(options.lifetime <= 0.0) throw std::invalid_argument("--lifetime must be positive");
         if(options.quoteInterval <= 0.0) throw std::invalid_argument("--quote-interval must be positive");
+        if(options.quoteSize < 1) throw std::invalid_argument("--quote-size must be at least 1");
+        if(options.countMm && options.market != "qr") throw std::invalid_argument("--qr-count-mm only applies to --market qr");
 
     }catch(const std::exception& error){
         std::cerr << "Error: " << error.what() << "\n";
@@ -135,6 +146,7 @@ ScenarioResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& 
     config.noise = noiseConfig;
     config.theta = options.theta;
     config.thetaReinit = options.thetaReinit;
+    config.countOtherOrders = options.countMm;
     config.maker = mmConfig;
     config.warmupSeconds = 10.0;
     config.durationSeconds = durationSeconds;
@@ -142,14 +154,18 @@ ScenarioResult RunOnce(const NoiseConfig& noiseConfig, const MarketMakerConfig& 
 }
 
 // Only printed on the queue-reactive market, so that the output of the noise market stays as it was.
-void PrintDecomposition(const PortfolioSummary& p, double priceMovesPerHour){
+void PrintDecomposition(const ScenarioResult& result){
+    const PortfolioSummary& p = result.portfolio;
     std::cout << "sources  : spread " << p.spreadPnl << ", inventory " << p.inventoryPnl << " (ticks x units)\n"
               << "risk     : " << 100.0 * p.timeAtLimit << " % of the time at the inventory limit";
     if(p.hourlyWindows >= 2) std::cout << ", std of the hourly PnL " << p.hourlyPnlStd;
     std::cout << "\n"
               << "markouts : " << p.markoutProfile[0] << " / " << p.markoutProfile[1] << " / " << p.markoutProfile[2]
               << " / " << p.markoutProfile[3] << " ticks/unit after 0.1 / 1 / 10 / 60 s\n"
-              << "market   : " << priceMovesPerHour << " reference price moves per hour\n";
+              << "picked off: " << 100.0 * p.pickedOffShare << " % of the volume (mid >= 1 tick against us 100 ms after the fill), PnL "
+              << p.pickedOffPnl << "\n"
+              << "market   : " << result.priceMovesPerHour << " reference price moves per hour, eta " << result.eta
+              << ", sigma(600 s) " << result.sigma600 << "\n";
 }
 
 void PrintDetailed(const NoiseConfig& noiseConfig, const MarketMakerConfig& mmConfig, double durationSeconds, const ScenarioResult& result){
@@ -226,6 +242,7 @@ int main(int argc, char* argv[]){
 
         MarketMakerConfig mmConfig;
         mmConfig.offsetTicks = options.offset;
+        mmConfig.quoteSize = static_cast<Quantity>(options.quoteSize);
         mmConfig.quoteInterval = std::max<SimTime>(1, std::llround(options.quoteInterval * static_cast<double>(kMillisecond)));
 
         if(options.strategy == "as"){
@@ -247,7 +264,7 @@ int main(int argc, char* argv[]){
 
         if(options.seeds == 1){
             PrintDetailed(noiseConfig, mmConfig, options.duration, result);
-            if(options.market == "qr") PrintDecomposition(result.portfolio, result.priceMovesPerHour);
+            if(options.market == "qr") PrintDecomposition(result);
             if(!options.csv.empty()) WriteCsv(options.csv, result.samples);
         }else{
             PrintSeedLine(noiseConfig.seed, result);
@@ -258,7 +275,7 @@ int main(int argc, char* argv[]){
         std::cout << "\n" << options.seeds << " seeds, strategy " << options.strategy;
         if(options.market == "qr"){   // the noise-flow parameters do not apply
             std::cout << ", queue-reactive market (theta " << options.theta << ", theta reinit " << options.thetaReinit
-                      << "), offset " << options.offset;
+                      << (options.countMm ? ", sees the market maker" : "") << "), offset " << options.offset;
         }else{
             std::cout << ", informed probability " << options.informed
                       << ", jump " << options.jumpSize << ", offset " << options.offset

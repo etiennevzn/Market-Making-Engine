@@ -85,4 +85,24 @@ Configurations that never trade (naive offset 2) are left out of the plots and n
 
 The CSV has one row per (configuration, seed). Its columns are the configuration, the seed and the measures of
 `PortfolioSummary`: `total_pnl`, `spread_pnl`, `inventory_pnl`, `hourly_pnl_std`, `time_at_limit`, the markouts,
-`price_moves_per_hour`, etc.
+`price_moves_per_hour`, `picked_off_share`, `picked_off_pnl`, `eta`, `sigma_600s`, and the settings `count_mm`,
+`quote_size`, `quote_interval_ms`.
+
+## Does it matter that the flow does not see the market maker?
+
+```
+cmake --build build-release               # builds sim/mm_bench
+python figures/plot_mm_impact.py          # ~20 min: writes figures/output/mm_impact.csv and mm_impact.png
+python figures/plot_mm_impact.py --csv figures/output/mm_impact.csv   # only redraws
+```
+
+Runs `mm_bench` on the grid mode {the flow ignores / counts the market maker's orders (`--qr-count-mm`)} × quote size
+{1, 5, 10 lots} × refresh interval {10, 100, 1000 ms} × {naive offset 0, AS γ 0.1, AS γ 0.3}, 30 seeds × 8 h per cell.
+- Top: price moves per hour and realized volatility at 10 min against the quote size (refresh 100 ms, mean over the
+  three configurations). The dashed line is the flow alone, measured with the same protocol (a market maker quoting
+  1 000 ticks away, never filled).
+- Bottom left: share of the volume picked off (mid ≥ 1 tick against the fill 100 ms later) against the refresh
+  interval, for 10-lot quotes. The labels give the PnL of these fills per hour.
+- Bottom right: PnL per unit traded for every configuration and size, both modes (refresh 100 ms).
+
+The values of the flow alone (131 moves an hour, σ 0.165, η 0.40) are written in the script (`NO_MM`).

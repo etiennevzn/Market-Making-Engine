@@ -43,7 +43,7 @@ void Portfolio::OnOwnFill(OrderId orderId, Side side, const Trade& trade, SimTim
     const Quantity quantity = trade.GetQuantity();
     const Price price = trade.GetPrice(); // price of the resting order
 
-    TrackPnlSources(side, price, quantity);
+    const double referenceMid = TrackPnlSources(side, price, quantity);
     TrackTimeAtLimit();
     ApplyFill(side, price, quantity);
     fills_.push_back(FillRecord{time, side, price, quantity});
@@ -55,12 +55,12 @@ void Portfolio::OnOwnFill(OrderId orderId, Side side, const Trade& trade, SimTim
 
     ScheduleMarkout(0, kShortHorizon, side, price, quantity);
     ScheduleMarkout(1, kLongHorizon, side, price, quantity);
-    ScheduleMarkout(2, kMarkoutProfile[0], side, price, quantity);
+    ScheduleMarkout(2, kMarkoutProfile[0], side, price, quantity, referenceMid);
     ScheduleMarkout(3, kMarkoutProfile[2], side, price, quantity);
     ScheduleMarkout(4, kMarkoutProfile[3], side, price, quantity);
 }
 
-void Portfolio::TrackPnlSources(Side side, Price price, Quantity quantity){
+double Portfolio::TrackPnlSources(Side side, Price price, Quantity quantity){
     // The mid the quotes were priced from: the book mid can already have moved, if this fill emptied the queue.
     // (The book mid is read without CurrentMid(), which would update lastMid_ and so change the other measures.)
     double mid = quoteMid_;
@@ -76,6 +76,7 @@ void Portfolio::TrackPnlSources(Side side, Price price, Quantity quantity){
     // The position held since the previous fill earned the change of the reference mid since then.
     if(!std::isnan(referenceMid_)) inventoryPnl_ += static_cast<double>(position_) * (mid - referenceMid_);
     referenceMid_ = mid;
+    return mid;
 }
 
 void Portfolio::TrackTimeAtLimit(){
@@ -119,13 +120,23 @@ double Portfolio::CurrentMid() const{
     return lastMid_;
 }
 
-void Portfolio::ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side side, Price price, Quantity quantity){
-    simulator_.ScheduleAfter(horizon, [this, horizonIndex, side, price, quantity]{
+void Portfolio::ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side side, Price price, Quantity quantity,
+                                double referenceMid){
+    simulator_.ScheduleAfter(horizon, [this, horizonIndex, side, price, quantity, referenceMid]{
         const double mid = CurrentMid();
         if(std::isnan(mid)) return;
         const double move = side == Side::Buy ? mid - static_cast<double>(price) : static_cast<double>(price) - mid;
         markoutSum_[horizonIndex] += move * static_cast<double>(quantity);
         markoutQty_[horizonIndex] += static_cast<double>(quantity);
+
+        if(horizonIndex == 2){   // 100 ms: picked off if the mid moved against us by a tick or more
+            const double against = side == Side::Buy ? referenceMid - mid : mid - referenceMid;
+            checkedQty_ += static_cast<double>(quantity);
+            if(against >= 1.0){
+                pickedOffQty_ += static_cast<double>(quantity);
+                pickedOffPnl_ += move * static_cast<double>(quantity);
+            }
+        }
     });
 }
 
@@ -170,6 +181,9 @@ PortfolioSummary Portfolio::Summary() const{
 
     const auto markout = [this](std::size_t i){ return markoutQty_[i] > 0 ? markoutSum_[i] / markoutQty_[i] : 0.0; };
     s.markoutProfile = {markout(2), markout(0), markout(3), markout(4)};
+
+    s.pickedOffShare = checkedQty_ > 0 ? pickedOffQty_ / checkedQty_ : 0.0;
+    s.pickedOffPnl = pickedOffPnl_;
 
     s.spreadPnl = spreadPnl_;
     s.inventoryPnl = inventoryPnl_;

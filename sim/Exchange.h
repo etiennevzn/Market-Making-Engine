@@ -12,6 +12,7 @@
 class Exchange{
 public:
     using TradeListener = std::function<void(const Trade&, SimTime)>;
+    using BookListener = std::function<void()>;
 
     explicit Exchange(Simulator& simulator) : simulator_(simulator) {}
 
@@ -21,16 +22,25 @@ public:
     OrderId NextOrderId() {return nextOrderId_++;}
     void AddTradeListener(TradeListener listener) {listeners_.push_back(std::move(listener));}
 
+    // Called after every Submit, Modify and Cancel, whoever sent it, once the trade listeners have run: the book may
+    // have changed (an order resting, leaving or trading). Lets a participant react to the orders of the others.
+    void AddBookListener(BookListener listener) {bookListeners_.push_back(std::move(listener));}
+
     Trades Submit(OrderPointer order){
-        return Publish(book_.AddOrder(std::move(order)));
+        Trades trades = Publish(book_.AddOrder(std::move(order)));
+        NotifyBookChange();
+        return trades;
     }
 
     Trades Modify(OrderModify modify){
-        return Publish(book_.ModifyOrder(std::move(modify)));
+        Trades trades = Publish(book_.ModifyOrder(std::move(modify)));
+        NotifyBookChange();
+        return trades;
     }
 
     void Cancel(OrderId orderId){
         book_.CancelOrder(orderId);
+        NotifyBookChange();
     }
 
 private:
@@ -40,8 +50,13 @@ private:
         return trades;
     }
 
+    void NotifyBookChange(){
+        for(const auto& listener : bookListeners_) listener();
+    }
+
     Simulator& simulator_;
     Orderbook book_{false}; //no wall-clock thread: simulated time only
     OrderId nextOrderId_{1};
     std::vector<TradeListener> listeners_;
+    std::vector<BookListener> bookListeners_;
 };

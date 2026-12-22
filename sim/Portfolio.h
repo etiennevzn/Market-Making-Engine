@@ -45,6 +45,11 @@ struct PortfolioSummary{
     std::size_t hourlyWindows{};
     double timeAtLimit{};            // share of the time with |position| >= the position limit (0 if no limit set)
     std::array<double, 4> markoutProfile{};   // markouts after kMarkoutProfile[i], same convention as markout1s
+
+    // Picked-off fills: 100 ms after the fill, the mid has moved against us by at least 1 tick from the reference mid
+    // (the price ran over the quote). Counted over the fills whose 100 ms check took place.
+    double pickedOffShare{};          // share of the volume
+    double pickedOffPnl{};            // sum over these fills of q * (mid 100 ms later - price), sign = our side
 };
 
 // Our own book-keeping: which orders are ours, how much of each is left, and what our fills did to
@@ -90,8 +95,9 @@ private:
     void OnOwnFill(OrderId orderId, Side side, const Trade& trade, SimTime time);
     void ApplyFillImpl(Side side, Price price, Quantity quantity);
     void TakeSample();
-    void ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side side, Price price, Quantity quantity);
-    void TrackPnlSources(Side side, Price price, Quantity quantity);   // before the fill changes the position
+    void ScheduleMarkout(std::size_t horizonIndex, SimTime horizon, Side side, Price price, Quantity quantity,
+                         double referenceMid = 0.0);   // referenceMid: only used at 100 ms (picked-off check)
+    double TrackPnlSources(Side side, Price price, Quantity quantity);   // before the fill changes the position; returns the reference mid
     void TrackTimeAtLimit();                                           // idem
 
     Simulator& simulator_;
@@ -123,4 +129,7 @@ private:
     SimTime measureStart_{-1};        // StartSampling time; -1 = not started
     SimTime lastPositionChange_{0};
     SimTime atLimitTime_{0};
+    double checkedQty_{0};            // volume whose 100 ms picked-off check took place
+    double pickedOffQty_{0};
+    double pickedOffPnl_{0};
 };

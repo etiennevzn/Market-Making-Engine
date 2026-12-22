@@ -225,3 +225,24 @@ TEST(GoodForDay, ThreadModeStartsAndStopsCleanly){
     book.AddOrder(Gtc(1, Side::Buy, 100, 5));
     EXPECT_EQ(book.Size(), 1u);
 }
+
+// Read-only accessors used by the queue-reactive flow to see the orders of the other participants.
+TEST(Accessors, QuantityAtAndRemainingQuantity){
+    Orderbook book{false};
+    book.AddOrder(Gtc(1, Side::Buy, 100, 10));
+    book.AddOrder(Gtc(2, Side::Buy, 100, 7, 1));
+    book.AddOrder(Gtc(3, Side::Sell, 102, 4));
+    book.AddOrder(Gtc(4, Side::Sell, 100, 3));   // trades 3 against order 1
+
+    EXPECT_EQ(book.QuantityAt(Side::Buy, 100), 14u);   // 7 left of order 1, plus order 2
+    EXPECT_EQ(book.QuantityAt(Side::Sell, 100), 0u);   // nothing rests on the ask side at 100
+    EXPECT_EQ(book.QuantityAt(Side::Sell, 102), 4u);
+    EXPECT_EQ(book.QuantityAt(Side::Buy, 99), 0u);
+
+    EXPECT_EQ(book.RemainingQuantity(1), 7u);
+    EXPECT_EQ(book.RemainingQuantity(2), 7u);
+    EXPECT_FALSE(book.RemainingQuantity(4).has_value());   // fully filled on arrival
+    book.CancelOrder(2);
+    EXPECT_FALSE(book.RemainingQuantity(2).has_value());
+    EXPECT_EQ(book.QuantityAt(Side::Buy, 100), 7u);
+}

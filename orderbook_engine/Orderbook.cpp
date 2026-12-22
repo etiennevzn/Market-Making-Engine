@@ -345,3 +345,28 @@ OrderbookLevelInfos Orderbook::GetOrderInfos() const{
 
     return OrderbookLevelInfos{bidInfos, askInfos};
 }
+
+//Summed from the orders of the level (data_ is keyed by price only, so it cannot tell the two sides apart)
+Quantity Orderbook::QuantityAt(Side side, Price price) const{
+    std::scoped_lock ordersLock{ordersMutex_};
+
+    const auto sum = [](const OrderPointers& orders){
+        Quantity total = 0;
+        for(const auto& order : orders) total += order->GetRemainingQuantity();
+        return total;
+    };
+
+    if(side == Side::Buy){
+        const auto it = bids_.find(price);
+        return it == bids_.end() ? 0 : sum(it->second);
+    }
+    const auto it = asks_.find(price);
+    return it == asks_.end() ? 0 : sum(it->second);
+}
+
+std::optional<Quantity> Orderbook::RemainingQuantity(OrderId orderId) const{
+    std::scoped_lock ordersLock{ordersMutex_};
+    const auto it = orders_.find(orderId);
+    if(it == orders_.end()) return std::nullopt;
+    return it->second.order_->GetRemainingQuantity();
+}
